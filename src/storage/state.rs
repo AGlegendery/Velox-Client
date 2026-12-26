@@ -84,6 +84,14 @@ impl AppState {
                 if parsed.theme_id.is_empty() {
                     parsed.theme_id = "adwaita-obsidian".to_string();
                 }
+                // Never load temporary Simulation Lab placeholder profiles during normal startup.
+                parsed.profiles.retain(|p| !p.is_simulated);
+                if let Some(ref sel) = parsed.selected_profile_id {
+                    if !parsed.profiles.iter().any(|p| &p.id == sel) {
+                        parsed.selected_profile_id =
+                            parsed.profiles.first().map(|p| p.id.clone());
+                    }
+                }
                 return parsed;
             }
         }
@@ -98,12 +106,30 @@ impl AppState {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let json = serde_json::to_string_pretty(self)
+        // Strip temporary Simulation Lab profiles before persisting so running `--lab`
+        // NEVER pollutes the user's real profile list!
+        let mut to_save = self.clone();
+        to_save.profiles.retain(|p| !p.is_simulated);
+        if let Some(ref sel) = to_save.selected_profile_id {
+            if !to_save.profiles.iter().any(|p| &p.id == sel) {
+                to_save.selected_profile_id = to_save.profiles.first().map(|p| p.id.clone());
+            }
+        }
+        let json = serde_json::to_string_pretty(&to_save)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
         let tmp = path.with_extension("json.tmp");
         fs::write(&tmp, json)?;
         fs::rename(tmp, path)?;
         Ok(())
+    }
+
+    pub fn remove_lab_profiles(&mut self) {
+        self.profiles.retain(|p| !p.is_simulated);
+        if let Some(ref sel) = self.selected_profile_id {
+            if !self.profiles.iter().any(|p| &p.id == sel) {
+                self.selected_profile_id = self.profiles.first().map(|p| p.id.clone());
+            }
+        }
     }
 
     pub fn ensure_lab_profiles(&mut self) {
@@ -210,6 +236,25 @@ mod tests {
         assert!(
             !reloaded.save_credentials_default,
             "Opt-out must persist so next prompt stays unchecked"
+        );
+
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn simulated_lab_profiles_are_never_persisted_to_disk() {
+        let tmp = std::env::temp_dir().join(format!("velox_lab_test_{}.json", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+
+        let mut st = AppState::default();
+        st.ensure_lab_profiles();
+        assert!(!st.profiles.is_empty(), "Lab mode should populate in-memory samples");
+        st.save_to(&tmp).unwrap();
+
+        let reloaded = AppState::load_from(&tmp);
+        assert!(
+            reloaded.profiles.is_empty(),
+            "Simulated lab profiles must NEVER leak into normal state.json"
         );
 
         let _ = fs::remove_file(&tmp);

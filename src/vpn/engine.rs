@@ -162,6 +162,9 @@ fn run_openvpn_session(
         return;
     }
 
+    // Auto-heal any already-imported config referencing missing distro scripts like /etc/openvpn/update-resolv-conf
+    strip_missing_up_down_scripts(&profile.config_path);
+
     let rt_dir = runtime_dir();
     if let Err(e) = fs::create_dir_all(&rt_dir) {
         emit_log(LogLevel::Error, format!("Runtime dir error: {e}"));
@@ -194,7 +197,9 @@ fn run_openvpn_session(
         None
     };
 
-    // Build OpenVPN command args
+    let openvpn_bin = find_openvpn_binary();
+
+    // Build OpenVPN command args (cross-distro compatible: OpenVPN 2.5, 2.6, 2.7)
     let mut ovpn_args: Vec<String> = vec![
         "--config".into(),
         profile.config_path.to_string_lossy().into_owned(),
@@ -208,8 +213,11 @@ fn run_openvpn_session(
         "interact".into(),
         "--verb".into(),
         "3".into(),
-        "--disable-dco".into(),
     ];
+
+    if supports_disable_dco(&openvpn_bin) {
+        ovpn_args.push("--disable-dco".into());
+    }
 
     if let Some(ref script) = dns_script {
         let sp = script.to_string_lossy().into_owned();
@@ -223,12 +231,13 @@ fn run_openvpn_session(
         ]);
     }
 
-    let openvpn_bin = find_openvpn_binary();
     emit_log(
         LogLevel::Info,
         format!(
-            "Starting {} via pkexec (mgmt 127.0.0.1:{})",
-            profile.original_filename, port
+            "Starting {} via {} (mgmt 127.0.0.1:{})",
+            profile.original_filename,
+            if is_root() { "openvpn" } else { "pkexec" },
+            port
         ),
     );
 
@@ -236,7 +245,7 @@ fn run_openvpn_session(
         Command::new(&openvpn_bin)
             .args(&ovpn_args)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
     } else {
@@ -244,12 +253,12 @@ fn run_openvpn_session(
             .arg(&openvpn_bin)
             .args(&ovpn_args)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
     };
 
-    let child = match spawn_res {
+    let mut child = match spawn_res {
         Ok(c) => c,
         Err(e) => {
             emit_log(
@@ -265,6 +274,44 @@ fn run_openvpn_session(
             return;
         }
     };
+
+    // Drain stdout & stderr in lightweight background threads so any OpenVPN or pkexec
+    // startup error is surfaced directly in Live OpenVPN Log!
+    if let Some(stdout) = child.stdout.take() {
+        let tx_out = tx.clone();
+        thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    let lvl = if trimmed.contains("error") || trimmed.contains("ERROR") || trimmed.contains("Exiting") {
+                        LogLevel::Error
+                    } else {
+                        LogLevel::Info
+                    };
+                    let _ = tx_out.send(VpnEvent::Log {
+                        level: lvl,
+                        message: trimmed.to_string(),
+                    });
+                }
+            }
+        });
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let tx_err = tx.clone();
+        thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    let _ = tx_err.send(VpnEvent::Log {
+                        level: LogLevel::Error,
+                        message: trimmed.to_string(),
+                    });
+                }
+            }
+        });
+    }
 
     if let Ok(mut guard) = child_slot.lock() {
         *guard = Some(child);
@@ -313,11 +360,36 @@ fn run_openvpn_session(
         *guard = stream.try_clone().ok();
     }
 
+    // Proper OpenVPN Management Interface password handshake:
+    // OpenVPN sends `ENTER PASSWORD:` (without trailing newline), then replies
+    // `SUCCESS: password is correct\r\n` after receiving our one-time secret.
+    {
+        use std::io::Read;
+        let mut banner = [0u8; 64];
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
+        let _ = stream.read(&mut banner);
+    }
+    let _ = writeln!(stream, "{mgmt_secret}");
+    let _ = stream.flush();
+
     let mut reader = BufReader::new(read_clone);
     let mut line = String::new();
 
-    // Authenticate with management password
-    let _ = writeln!(stream, "{mgmt_secret}");
+    // Wait briefly for management auth confirmation before releasing hold
+    let auth_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < auth_deadline && !stop.load(Ordering::SeqCst) {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if line.contains("SUCCESS: password is correct") || line.starts_with(">HOLD:") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
     let _ = writeln!(stream, "state on");
     let _ = writeln!(stream, "log on");
     let _ = writeln!(stream, "bytecount 1");
@@ -586,6 +658,45 @@ fn probe_internet_latency() -> Option<u32> {
 
 fn escape_mgmt_arg(input: &str) -> String {
     input.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn strip_missing_up_down_scripts(config_path: &std::path::Path) {
+    let Ok(raw) = fs::read_to_string(config_path) else {
+        return;
+    };
+    let mut changed = false;
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let mut parts = trimmed.split_whitespace();
+        if let (Some(dir), Some(arg)) = (parts.next(), parts.next()) {
+            let d = dir.to_lowercase();
+            if d == "up" || d == "down" {
+                let script = arg.trim_matches('"').trim_matches('\'');
+                if !std::path::Path::new(script).exists() {
+                    out.push(format!("# [VeloxVPN stripped missing script]: {trimmed}"));
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+        out.push(line.to_string());
+    }
+    if changed {
+        let _ = fs::write(config_path, out.join("\n") + "\n");
+    }
+}
+
+fn supports_disable_dco(openvpn_bin: &str) -> bool {
+    Command::new(openvpn_bin)
+        .arg("--help")
+        .output()
+        .ok()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout).contains("--disable-dco")
+                || String::from_utf8_lossy(&o.stderr).contains("--disable-dco")
+        })
+        .unwrap_or(false)
 }
 
 fn find_openvpn_binary() -> String {

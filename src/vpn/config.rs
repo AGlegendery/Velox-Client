@@ -157,6 +157,21 @@ pub fn parse_ovpn_str(
                 }
                 out_lines.push("auth-user-pass".to_string());
             }
+            "up" | "down" => {
+                // Distro-specific DNS scripts (e.g. /etc/openvpn/update-resolv-conf in ProtonVPN configs)
+                // frequently don't exist on Arch/Fedora and cause OpenVPN to fail on connect!
+                if tokens.len() >= 2 {
+                    let script = tokens[1].trim_matches('"').trim_matches('\'');
+                    if !Path::new(script).exists() {
+                        compat_notes.push(format!(
+                            "Removed missing script `{script}` (handled by VeloxVPN DNS Guard)"
+                        ));
+                        out_lines.push(format!("# [VeloxVPN stripped missing script]: {trimmed}"));
+                        continue;
+                    }
+                }
+                out_lines.push(line.to_string());
+            }
             "cipher" => {
                 if tokens.len() >= 2 {
                     let c = tokens[1].to_uppercase();
@@ -228,8 +243,17 @@ pub fn parse_ovpn_str(
         if !has_data_ciphers_fallback {
             out_lines.push(format!("data-ciphers-fallback {lc}"));
         }
-        compat_notes.push(format!("Mapped legacy cipher {lc} → data-ciphers + fallback"));
-        format!("{lc} → GCM")
+        let already_modern = matches!(
+            lc.as_str(),
+            "AES-256-GCM" | "AES-128-GCM" | "CHACHA20-POLY1305"
+        );
+        if already_modern {
+            compat_notes.push(format!("Upgraded cipher {lc} → data-ciphers"));
+            lc.clone()
+        } else {
+            compat_notes.push(format!("Mapped legacy cipher {lc} → data-ciphers + fallback"));
+            format!("{lc} → GCM")
+        }
     } else {
         "AES-256-GCM".to_string()
     };

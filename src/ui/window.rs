@@ -812,9 +812,28 @@ pub fn build_main_window(
             c.lab_bar.set_visible(next);
             if next {
                 c.app_state.borrow_mut().ensure_lab_profiles();
-                c.rebuild_sidebar();
-                c.refresh_detail();
+            } else {
+                // Disconnect if currently running a simulated profile, then remove lab placeholders
+                let active_is_sim = c
+                    .active_profile_id
+                    .borrow()
+                    .as_ref()
+                    .and_then(|id| {
+                        c.app_state
+                            .borrow()
+                            .profiles
+                            .iter()
+                            .find(|p| &p.id == id)
+                            .map(|p| p.is_simulated)
+                    })
+                    .unwrap_or(false);
+                if active_is_sim {
+                    c.disconnect_current();
+                }
+                c.app_state.borrow_mut().remove_lab_profiles();
             }
+            c.rebuild_sidebar();
+            c.refresh_detail();
         });
         window.add_action(&act_lab);
     }
