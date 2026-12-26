@@ -1,1 +1,215 @@
-# Velox-Client
+<div align="center">
+
+# VeloxVPN
+
+### Fast, Native Linux OpenVPN GUI Client — Built in Rust (GTK4 + Libadwaita)
+
+**Windows-grade `.ovpn` reliability · ~1 MB native binary · Zero Electron · 6 Enchanted Themes · 60fps Particle Physics**
+
+<p>
+  <a href="https://github.com/AGlegendery/Velox-Client/releases/latest">
+    <img src="https://img.shields.io/github/v/release/AGlegendery/Velox-Client?style=for-the-badge&color=2ec27e&label=Release" alt="Latest Release" />
+  </a>
+  <img src="https://img.shields.io/badge/Rust-2021-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust" />
+  <img src="https://img.shields.io/badge/UI-GTK4%20%2B%20Libadwaita-3584e4?style=for-the-badge&logo=gnome&logoColor=white" alt="GTK4 + Libadwaita" />
+  <img src="https://img.shields.io/badge/Binary-~1%20MB%20Native-10b981?style=for-the-badge" alt="1 MB Native Binary" />
+  <img src="https://img.shields.io/badge/Linux-Arch%20%7C%20Fedora%20%7C%20Debian%20%7C%20Ubuntu-6366f1?style=for-the-badge&logo=linux&logoColor=white" alt="Cross-Distro Linux" />
+  <img src="https://img.shields.io/badge/Languages-English%20%26%20%D9%81%D8%A7%D8%B1%D8%B3%DB%8C%20RTL-8b5cf6?style=for-the-badge" alt="English & Persian RTL" />
+  <a href="./LICENSE">
+    <img src="https://img.shields.io/badge/License-MIT-a855f7?style=for-the-badge" alt="MIT License" />
+  </a>
+</p>
+
+<br />
+
+<img src="assets/velox-motion.gif" alt="VeloxVPN Motion Graphic Showcase" width="900" />
+
+<br />
+
+*Drop any `.ovpn` file onto the window and connect in one click — no README hunting, no connection loops, no 2 GB RAM Electron bloat.*
+
+</div>
+
+---
+
+## Why VeloxVPN?
+
+On Windows, the official OpenVPN GUI connects most `.ovpn` profiles in two seconds. On Linux, users are often stuck between cryptic CLI flags, outdated wrappers that choke on modern OpenVPN 2.6/2.7 + OpenSSL 3/4, or heavy Electron apps eating over 1.5–2 GB of RAM.
+
+**VeloxVPN** solves all four problems in a single ~1 MB native Rust binary:
+
+| Pain Point | Typical Linux OpenVPN Clients | VeloxVPN |
+| :--- | :--- | :--- |
+| **Memory & Footprint** | 500 MB – 2 GB RAM (Electron / Chromium) | **~1 MB stripped Rust binary**, ultra-low native RAM |
+| **Adding a Config** | Buried menus or manual CLI setup | **Drag & drop `.ovpn` anywhere** or click `+ Import .ovpn` |
+| **Windows `.ovpn` Compatibility** | Fails on `block-outside-dns`, legacy `cipher`, or DNS | **Automatic Windows → Linux config sanitizer** + DNS guard |
+| **Saved Credentials** | Re-type every time, or silently saves bad passwords | **Smart Keyring memory** (default ON, remembers opt-out, never saves on `AUTH_FAILED`) |
+| **Distro & Compositor Support** | Breaks across distros or Wayland | Native **Wayland & X11** on **Arch, Fedora, Debian, Ubuntu** & more |
+
+---
+
+## Key Features
+
+### 1. Windows-Grade OpenVPN Compatibility on Linux
+VeloxVPN parses every `.ovpn` profile you import, copies external certificate/key references into its managed local store (so cleaning `~/Downloads` never breaks your VPN), and automatically repairs common Linux failure traps:
+
+- **Strips Windows-only directives** that crash Linux OpenVPN (`block-outside-dns`, `register-dns`, `route-method`, `win-sys`, `windows-driver`, `tap-sleep`).
+- **Fixes OpenVPN 2.6 / 2.7 cipher rejections** by mapping legacy `cipher <X>` directives into `data-ciphers` + `data-ciphers-fallback` and enabling `providers legacy default` on OpenSSL 3/4 when older ciphers are encountered.
+- **Handles `comp-lzo` / `compress`** automatically with `allow-compression yes`.
+- **Zero-Loop Management Socket**: Drives `openvpn` over a per-session localhost management socket (`--management-query-passwords`, `--management-hold`, `--auth-retry interact`, `--bytecount 1`) — passwords are **never written to plaintext temp files**, and `AUTH_FAILED` terminates cleanly instead of hanging in infinite retry loops.
+- **Cross-Distro DNS Leak Protection**: Automatically applies server-pushed DNS and restores it cleanly on exit across **`systemd-resolved` (`resolvectl`)**, **`resolvconf`**, and safe **`/etc/resolv.conf`** backup/restore fallback.
+
+### 2. Smart Credential Memory
+Designed specifically so 1-click connect feels effortless without compromising security:
+
+- **Checked by default** the first time you sign in to a password-protected profile.
+- **Remembers opt-out**: If you uncheck *"Save username & password"*, VeloxVPN persists that preference as **OFF** for future prompts so you never accidentally store credentials.
+- **Validated before saving**: Credentials are committed to **Linux Secret Service (`secret-tool`)** (with a user-private `0600` fallback vault for minimal WMs like bare Hyprland/Sway) **strictly after authentication succeeds**.
+- **Wrong password safety**: On `AUTH_FAILED`, pending credentials are immediately discarded, never saved, and the sign-in dialog re-opens cleanly with your username preserved and a clear inline error alert.
+
+### 3. Live 60fps Particle Hero & Network Health Intelligence
+Inside the enchanted Adwaita Hero Card, a subtle hardware-composited **60fps Cairo particle field** reflects your tunnel's real-time state at a glance:
+
+| Connection State | Particle Behavior | Visual Feedback |
+| :--- | :--- | :--- |
+| **Disconnected** | Delicate micro-particles rest **completely stationary** | Calm neutral pill · ~0% idle CPU |
+| **Connecting** | Particles accelerate rapidly in **one cohesive direction** with motion streaks | Accent glow · Live handshake log |
+| **Connected** | The **exact same particles** smoothly decelerate into a calm flow scaled by real throughput | Emerald tint · Inline IP, ↓/↑ speed, ping & uptime |
+| **Low Speed** | Particle speed throttles down to a slow amber crawl | Amber warning banner: *"Low connection speed"* |
+| **Internet Dropped** | Forward flow stalls with subtle rose jitter while VPN is active | Alert banner: *"Connection lost — attempting to reconnect..."* |
+| **On Disconnect** | Particles **scatter radially outward** and damp smoothly back to stationary rest | Clean teardown & DNS restoration |
+
+### 4. Enchanted Adwaita Native + 6 Live Themes + English & فارسی (RTL)
+Open the **2×3 Live Appearance & Themes Gallery** to preview and switch palettes instantaneously without restarting:
+
+- **Adwaita Obsidian** *(Dark)* — Refined native Linux dark with electric blue & emerald accents
+- **Adwaita Pearl** *(Light)* — Crisp, airy daylight Adwaita with sapphire accents
+- **Nordic Aurora** *(Dark)* — Cool Arctic slate with frost cyan & aurora green
+- **Catppuccin Mocha** *(Dark)* — Velvet midnight with lavender & mint
+- **Emerald Abyss** *(Dark)* — Deep forest obsidian with bioluminescent teal
+- **Rosé Pine Moon** *(Dark)* — Warm twilight plum with iris & foam
+
+Instant **English / فارسی (RTL)** toggle in the headerbar with native Pango bidi handling and full Vazirmatn + Adwaita Sans typography.
+
+---
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="assets/screenshots/dark-obsidian.png" alt="Adwaita Obsidian Connected" />
+      <p align="center"><b>Adwaita Obsidian (Dark)</b> — Connected with live telemetry &amp; particles</p>
+    </td>
+    <td width="50%">
+      <img src="assets/screenshots/light-pearl.png" alt="Adwaita Pearl Light" />
+      <p align="center"><b>Adwaita Pearl (Light)</b> — Airy native GNOME light mode</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="assets/screenshots/theme-gallery.png" alt="Live 2x3 Theme Gallery" />
+      <p align="center"><b>2×3 Live Theme Gallery</b> — Instant live palette &amp; particle switching</p>
+    </td>
+    <td width="50%">
+      <img src="assets/screenshots/emerald-abyss.png" alt="Emerald Abyss Theme" />
+      <p align="center"><b>Emerald Abyss</b> — Bioluminescent midnight forest palette</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="assets/screenshots/persian-rtl.png" alt="Persian RTL Mode" />
+      <p align="center"><b>Persian (فارسی) Full RTL</b> — Rosé Pine Moon theme</p>
+    </td>
+    <td width="50%">
+      <img src="assets/screenshots/smart-auth.png" alt="Smart Credential Dialog" />
+      <p align="center"><b>Smart Credential Prompt</b> — Stateful keyring checkbox &amp; auth safety</p>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Installation
+
+### Option 1: Download Prebuilt Binary (`v0.1.0`)
+
+Grab the latest Linux `x86_64` archive from [GitHub Releases](https://github.com/AGlegendery/Velox-Client/releases/latest):
+
+```bash
+tar -xzf velox-vpn-v0.1.0-linux-x86_64.tar.gz
+sudo install -Dm755 velox-vpn /usr/local/bin/velox-vpn
+install -Dm644 velox-vpn.desktop ~/.local/share/applications/velox-vpn.desktop
+```
+
+### Option 2: Build from Source (All Linux Distros)
+
+#### 1. Install Runtime & Build Dependencies
+
+- **Arch Linux / EndeavourOS / CachyOS / Manjaro**:
+  ```bash
+  sudo pacman -S gtk4 libadwaita openvpn polkit libsecret rust
+  ```
+- **Fedora / Nobara**:
+  ```bash
+  sudo dnf install gtk4-devel libadwaita-devel openvpn polkit libsecret rust cargo
+  ```
+- **Debian / Ubuntu / Pop!_OS / Linux Mint**:
+  ```bash
+  sudo apt install libgtk-4-dev libadwaita-1-dev openvpn policykit-1 libsecret-tools pkg-config build-essential
+  ```
+
+#### 2. Compile & Run
+
+```bash
+git clone https://github.com/AGlegendery/Velox-Client.git
+cd Velox-Client
+cargo build --release
+./target/release/velox-vpn
+```
+
+#### Interactive Simulation Lab Mode
+Want to preview all particle states (Connecting, Smooth Connected Deceleration, Low Speed Warning, Internet Drop Reconnecting, Disconnect Scatter), themes, and wrong-password flows immediately without needing a remote server or `pkexec`?
+
+```bash
+./target/release/velox-vpn --lab
+```
+
+You can also pass `--theme <id>` (e.g. `emerald-abyss`, `adwaita-pearl`, `rose-pine-moon`) or `--lang fa|en`.
+
+---
+
+## Project Architecture
+
+```text
+src/
+├── main.rs                  # GTK4/Libadwaita app bootstrap & CLI flags (--lab, --theme, --lang)
+├── i18n.rs                  # Bilingual English & Persian (RTL) strings + Pango markup escaping
+├── storage/
+│   ├── state.rs             # Profile metadata & persistent save_credentials_default preference
+│   └── credentials.rs       # Linux Secret Service (secret-tool) + 0600 machine-bound fallback vault
+├── vpn/
+│   ├── config.rs            # .ovpn parser, external cert copier & Windows → Linux sanitizer
+│   ├── dns.rs               # Cross-distro DNS helper (resolvectl / resolvconf / resolv.conf)
+│   ├── engine.rs            # Native OpenVPN management-socket engine, AUTH_FAILED guard & health monitor
+│   └── lab.rs               # Interactive simulation driver sharing the exact same VpnEvent stream
+└── ui/
+    ├── window.rs            # Enchanted Adwaita Native window, drag & drop, live logs & telemetry
+    ├── particles.rs         # 60fps Cairo continuous particle physics engine
+    ├── themes.rs            # 6 Libadwaita 1.6+ / 1.10 CSS palettes + particle color palettes
+    ├── theme_dialog.rs      # 2×3 live Cairo preview Theme Gallery dialog
+    ├── auth_dialog.rs       # Smart Credential Prompt dialog with stateful checkbox
+    └── import_dialog.rs     # Zero-friction .ovpn preview & compatibility report dialog
+```
+
+### Security Model
+- The GUI runs strictly as your **normal unprivileged user** (preserving Wayland security, desktop themes, and user keyring access).
+- Only the `openvpn` tunnel worker elevates via `pkexec`.
+- Management socket communication binds strictly to `127.0.0.1` on an ephemeral port protected by a random per-session secret (`0600` temp file immediately unlinked after handshake).
+
+---
+
+## Contributing & License
+
+Issues, PRs, distro packages (AUR, Flatpak, `.deb`, `.rpm`), and new enchanted themes are welcome!
+Licensed under the [MIT License](./LICENSE).

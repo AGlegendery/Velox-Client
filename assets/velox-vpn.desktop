@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=VeloxVPN
+GenericName=OpenVPN Client
+Comment=Lightweight native Linux OpenVPN client in Rust (GTK4 + Libadwaita)
+Exec=velox-vpn
+Icon=network-vpn-symbolic
+Terminal=false
+Categories=Network;Utility;GTK;
+Keywords=vpn;openvpn;network;tunnel;security;
+StartupWMClass=io.github.veloxvpn.Client
