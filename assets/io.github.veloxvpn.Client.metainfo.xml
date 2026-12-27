@@ -20,6 +20,11 @@
   <url type="homepage">https://github.com/AGlegendery/Velox-Client</url>
   <url type="bugtracker">https://github.com/AGlegendery/Velox-Client/issues</url>
   <releases>
+    <release version="0.2.2" date="2026-12-27">
+      <description>
+        <p>Fixed first-run cold-start OpenVPN management handshake and hold-release stalls, eliminated the 1-second UI freeze on disconnect via non-blocking teardown, and added a built-in SHA-256 verified Auto-Updater.</p>
+      </description>
+    </release>
     <release version="0.2.1" date="2026-12-27">
       <description>
         <p>Added automatic missing-OpenVPN detection, cross-distro install guidance (Arch, Debian/Ubuntu, Fedora, openSUSE, Void, Alpine, Silverblue, NixOS), and 1-click automatic OpenVPN installation with live terminal output.</p>

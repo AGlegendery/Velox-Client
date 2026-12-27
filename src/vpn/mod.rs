@@ -112,6 +112,11 @@ impl VpnController {
         self.real_engine.disconnect(emit_scatter);
     }
 
+    pub fn disconnect_blocking(&mut self) {
+        self.lab_engine.disconnect(false);
+        self.real_engine.disconnect_blocking();
+    }
+
     pub fn trigger_lab_preset(&mut self, preset: LabNetworkPreset) {
         self.lab_engine.apply_preset(preset);
     }

@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use crate::i18n::{pango_escape, strings, Lang};
 use crate::storage::credentials::{CredentialStore, SavedCredentials};
 use crate::storage::state::{AppState, VpnProfile};
-use crate::system::{autostart, deps};
+use crate::system::{autostart, deps, updater};
+use crate::system::updater::{ReleaseInfo, UpdateCheckResult, CURRENT_VERSION};
 use crate::ui::auth_dialog::show_auth_dialog;
 use crate::ui::deps_dialog::show_install_openvpn_dialog;
 use crate::ui::import_dialog::show_import_dialog;
@@ -26,6 +27,7 @@ use crate::ui::particles::{ParticleCanvas, ParticleMode};
 use crate::ui::theme_dialog::show_theme_gallery;
 use crate::ui::themes::{apply_theme, find_theme};
 use crate::ui::tray::{SystemTray, TrayCommand, TrayProfileItem, TraySnapshot};
+use crate::ui::update_dialog::show_update_dialog;
 use crate::vpn::config::{import_parsed_profile, parse_ovpn_file, parse_ovpn_str};
 use crate::vpn::killswitch::emergency_disable_killswitch;
 use crate::vpn::{ConnectionState, LabNetworkPreset, LogLevel, VpnController, VpnEvent};
@@ -47,6 +49,8 @@ pub struct WindowContext {
     simulate_missing_openvpn: bool,
     openvpn_available: Rc<RefCell<bool>>,
     deps_banner: adw::Banner,
+    update_banner: adw::Banner,
+    available_update: Rc<RefCell<Option<ReleaseInfo>>>,
 
     // Live runtime state
     conn_state: Rc<RefCell<ConnectionState>>,
@@ -120,6 +124,9 @@ pub struct WindowContext {
     row_close_to_tray: adw::SwitchRow,
     row_autostart: adw::SwitchRow,
     row_auto_connect: adw::SwitchRow,
+    row_auto_updates: adw::SwitchRow,
+    row_check_updates: adw::ActionRow,
+    check_updates_btn: Button,
 
     group_compat: adw::PreferencesGroup,
     row_compat_fixes: adw::ActionRow,
@@ -139,6 +146,7 @@ pub fn build_main_window(
     start_minimized: bool,
     quit_on_close_flag: bool,
     simulate_missing_openvpn: bool,
+    simulate_update: bool,
     override_theme: Option<String>,
     override_lang: Option<Lang>,
 ) -> adw::ApplicationWindow {
@@ -265,6 +273,7 @@ pub fn build_main_window(
     let sec1 = gio::Menu::new();
     sec1.append(Some(s.lab_menu_toggle), Some("win.toggle-lab"));
     sec1.append(Some(s.menu_reset_ks), Some("win.reset-killswitch"));
+    sec1.append(Some(s.menu_check_updates), Some("win.check-updates"));
     menu.append_section(None, &sec1);
     let sec2 = gio::Menu::new();
     sec2.append(Some("About VeloxVPN"), Some("win.about"));
@@ -291,6 +300,15 @@ pub fn build_main_window(
         .build();
     deps_banner.add_css_class("velox-deps-banner");
     content_toolbar.add_top_bar(&deps_banner);
+
+    // Proactive Auto-Update Banner (revealed automatically when a newer GitHub Release exists)
+    let update_banner = adw::Banner::builder()
+        .title("")
+        .button_label(s.update_banner_btn)
+        .revealed(false)
+        .build();
+    update_banner.add_css_class("velox-update-banner");
+    content_toolbar.add_top_bar(&update_banner);
 
     // =========================================================================
     // CONTENT STACK (Empty State vs Profile Detail Canvas)
@@ -564,9 +582,27 @@ pub fn build_main_window(
         .active(app_state.borrow().auto_connect_on_startup)
         .build();
 
+    let row_auto_updates = adw::SwitchRow::builder()
+        .title(&pango_escape(s.row_auto_updates))
+        .subtitle(&pango_escape(s.row_auto_updates_sub))
+        .active(app_state.borrow().auto_check_updates)
+        .build();
+
+    let row_check_updates = adw::ActionRow::builder()
+        .title(&pango_escape(s.row_check_updates))
+        .subtitle(&pango_escape(&format!("\u{2066}v{CURRENT_VERSION}\u{2069}")))
+        .build();
+    row_check_updates.add_prefix(&Image::from_icon_name("software-update-available-symbolic"));
+    let check_updates_btn = Button::with_label(s.btn_check_now);
+    check_updates_btn.add_css_class("pill");
+    check_updates_btn.set_valign(Align::Center);
+    row_check_updates.add_suffix(&check_updates_btn);
+
     group_system.add(&row_close_to_tray);
     group_system.add(&row_autostart);
     group_system.add(&row_auto_connect);
+    group_system.add(&row_auto_updates);
+    group_system.add(&row_check_updates);
     detail_vbox.append(&group_system);
 
     // =========================================================================
@@ -664,6 +700,8 @@ pub fn build_main_window(
         simulate_missing_openvpn,
         openvpn_available: Rc::new(RefCell::new(openvpn_present)),
         deps_banner,
+        update_banner,
+        available_update: Rc::new(RefCell::new(None)),
         conn_state: Rc::new(RefCell::new(ConnectionState::Disconnected)),
         active_profile_id: Rc::new(RefCell::new(None)),
         connected_since: Rc::new(RefCell::new(None)),
@@ -723,6 +761,9 @@ pub fn build_main_window(
         row_close_to_tray,
         row_autostart,
         row_auto_connect,
+        row_auto_updates,
+        row_check_updates,
+        check_updates_btn,
         group_compat,
         row_compat_fixes,
         row_logs_expander,
@@ -752,6 +793,14 @@ pub fn build_main_window(
         let c = ctx.clone();
         ctx.deps_banner.connect_button_clicked(move |_| {
             c.open_install_openvpn_dialog();
+        });
+    }
+
+    // Proactive "Update Now" banner button
+    {
+        let c = ctx.clone();
+        ctx.update_banner.connect_button_clicked(move |_| {
+            c.open_update_dialog();
         });
     }
 
@@ -923,6 +972,22 @@ pub fn build_main_window(
             c.app_state.borrow().save();
         });
     }
+    {
+        let c = ctx.clone();
+        ctx.row_auto_updates.connect_active_notify(move |sw| {
+            if *c.suppress_switch_signal.borrow() {
+                return;
+            }
+            c.app_state.borrow_mut().auto_check_updates = sw.is_active();
+            c.app_state.borrow().save();
+        });
+    }
+    {
+        let c = ctx.clone();
+        ctx.check_updates_btn.connect_clicked(move |_| {
+            c.trigger_update_check(true);
+        });
+    }
 
     // Clear logs
     {
@@ -1027,6 +1092,14 @@ pub fn build_main_window(
         window.add_action(&act_ks);
     }
     {
+        let act_upd = gio::SimpleAction::new("check-updates", None);
+        let c = ctx.clone();
+        act_upd.connect_activate(move |_, _| {
+            c.trigger_update_check(true);
+        });
+        window.add_action(&act_upd);
+    }
+    {
         let act_quit = gio::SimpleAction::new("quit", None);
         let c = ctx.clone();
         act_quit.connect_activate(move |_, _| {
@@ -1068,8 +1141,19 @@ pub fn build_main_window(
                 return glib::Propagation::Stop;
             }
 
-            c.vpn.borrow_mut().disconnect(false);
+            c.vpn.borrow_mut().disconnect_blocking();
             glib::Propagation::Proceed
+        });
+    }
+
+    // Automatic background update check (or instant preview when `--simulate-update` is passed)
+    if simulate_update {
+        let sim = updater::simulated_release_info();
+        ctx.present_available_update(sim, false);
+    } else if ctx.app_state.borrow().auto_check_updates && !start_in_lab {
+        let c = ctx.clone();
+        glib::timeout_add_local_once(Duration::from_secs(2), move || {
+            c.trigger_update_check(false);
         });
     }
 
@@ -1176,6 +1260,13 @@ impl WindowContext {
         self.content_page.set_title(s.app_name);
         self.deps_banner.set_title(s.deps_banner_title);
         self.deps_banner.set_button_label(Some(s.deps_banner_btn));
+        self.update_banner.set_button_label(Some(s.update_banner_btn));
+        if let Some(ref rel) = *self.available_update.borrow() {
+            self.update_banner.set_title(&format!(
+                "{} \u{2066}v{}\u{2069}",
+                s.update_banner_prefix, rel.version
+            ));
+        }
         self.drop_btn_label.set_text(s.drop_hint);
         self.empty_status.set_title(s.empty_title);
         self.empty_status.set_description(Some(s.empty_subtitle));
@@ -1229,6 +1320,13 @@ impl WindowContext {
             .set_title(&pango_escape(s.row_auto_connect));
         self.row_auto_connect
             .set_subtitle(&pango_escape(s.row_auto_connect_sub));
+        self.row_auto_updates
+            .set_title(&pango_escape(s.row_auto_updates));
+        self.row_auto_updates
+            .set_subtitle(&pango_escape(s.row_auto_updates_sub));
+        self.row_check_updates
+            .set_title(&pango_escape(s.row_check_updates));
+        self.check_updates_btn.set_label(s.btn_check_now);
 
         self.group_compat.set_title(&pango_escape(s.group_compat));
         self.row_compat_fixes
@@ -1604,7 +1702,7 @@ impl WindowContext {
 
     fn quit_cleanly(&self) {
         *self.force_quit.borrow_mut() = true;
-        self.vpn.borrow_mut().disconnect(false);
+        self.vpn.borrow_mut().disconnect_blocking();
         self.window.close();
     }
 
@@ -1844,6 +1942,10 @@ impl WindowContext {
                 just_disconnected,
                 ..
             } => {
+                // Ignore late/stale events emitted by a previous session after the user clicked Disconnect
+                if self.active_profile_id.borrow().as_deref() != Some(&profile_id) {
+                    return;
+                }
                 *self.conn_state.borrow_mut() = state;
                 if matches!(state, ConnectionState::Disconnected | ConnectionState::AuthFailed) {
                     *self.active_profile_id.borrow_mut() = None;
@@ -1890,6 +1992,9 @@ impl WindowContext {
                 self.refresh_detail();
             }
             VpnEvent::AuthSucceeded { profile_id } => {
+                if self.active_profile_id.borrow().as_deref() != Some(&profile_id) {
+                    return;
+                }
                 *self.session_retry_creds.borrow_mut() = None;
                 *self.startup_error_msg.borrow_mut() = None;
                 let pending = self.pending_save_creds.borrow_mut().take();
@@ -1909,6 +2014,9 @@ impl WindowContext {
                 self.refresh_detail();
             }
             VpnEvent::AuthFailed { profile_id, reason } => {
+                if self.active_profile_id.borrow().as_deref() != Some(&profile_id) {
+                    return;
+                }
                 self.append_log(LogLevel::Error, &format!("Auth failed ({reason}) — credentials not saved"));
                 *self.pending_save_creds.borrow_mut() = None;
                 *self.session_retry_creds.borrow_mut() = None;
@@ -1950,6 +2058,9 @@ impl WindowContext {
                 message,
                 is_admin_auth_error,
             } => {
+                if self.active_profile_id.borrow().as_deref() != Some(&profile_id) {
+                    return;
+                }
                 *self.conn_state.borrow_mut() = ConnectionState::Disconnected;
                 *self.active_profile_id.borrow_mut() = None;
                 *self.connected_since.borrow_mut() = None;
@@ -2162,6 +2273,78 @@ impl WindowContext {
             }
             Err(e) => self.show_toast(&e),
         }
+    }
+
+    fn present_available_update(&self, info: ReleaseInfo, open_dialog_now: bool) {
+        let s = strings(self.app_state.borrow().lang);
+        self.update_banner.set_title(&format!(
+            "{} \u{2066}v{}\u{2069}",
+            s.update_banner_prefix, info.version
+        ));
+        self.update_banner.set_button_label(Some(s.update_banner_btn));
+        self.update_banner.set_revealed(true);
+        *self.available_update.borrow_mut() = Some(info);
+        if open_dialog_now {
+            self.open_update_dialog();
+        }
+    }
+
+    fn trigger_update_check(&self, interactive: bool) {
+        let s = strings(self.app_state.borrow().lang);
+        if interactive {
+            self.show_toast(s.update_checking_toast);
+            self.check_updates_btn.set_sensitive(false);
+        }
+        let (tx, rx) = mpsc::channel::<UpdateCheckResult>();
+        updater::check_for_update_async(tx);
+
+        let c = self.clone();
+        glib::timeout_add_local(Duration::from_millis(120), move || {
+            match rx.try_recv() {
+                Ok(UpdateCheckResult::Available(info)) => {
+                    c.check_updates_btn.set_sensitive(true);
+                    c.present_available_update(info, interactive);
+                    glib::ControlFlow::Break
+                }
+                Ok(UpdateCheckResult::UpToDate(ver)) => {
+                    c.check_updates_btn.set_sensitive(true);
+                    if interactive {
+                        let s = strings(c.app_state.borrow().lang);
+                        c.show_toast(&format!("{} (v{ver})", s.update_uptodate_toast));
+                    }
+                    glib::ControlFlow::Break
+                }
+                Ok(UpdateCheckResult::Error(err)) => {
+                    c.check_updates_btn.set_sensitive(true);
+                    if interactive {
+                        let s = strings(c.app_state.borrow().lang);
+                        c.show_toast(&format!("{}: {err}", s.update_err_toast));
+                    }
+                    glib::ControlFlow::Break
+                }
+                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    c.check_updates_btn.set_sensitive(true);
+                    glib::ControlFlow::Break
+                }
+            }
+        });
+    }
+
+    fn open_update_dialog(&self) {
+        let Some(info) = self.available_update.borrow().clone() else {
+            return;
+        };
+        let lang = self.app_state.borrow().lang;
+        let c_toast = self.clone();
+        let c_quit = self.clone();
+        show_update_dialog(
+            &self.window,
+            lang,
+            info,
+            move |msg| c_toast.show_toast(msg),
+            move || c_quit.quit_cleanly(),
+        );
     }
 
     fn open_sample_import_preview(&self) {

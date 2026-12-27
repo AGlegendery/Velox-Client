@@ -693,6 +693,23 @@ banner.velox-deps-banner button {{
 banner.velox-deps-banner button:hover {{
     background-color: alpha({warn_fg}, 0.26);
 }}
+
+banner.velox-update-banner > revealer > widget {{
+    background-color: {ok_pill_bg};
+    color: {connected};
+    border-bottom: 1px solid alpha({connected}, 0.40);
+}}
+
+banner.velox-update-banner button {{
+    background-color: alpha({connected}, 0.18);
+    color: {connected};
+    border: 1px solid alpha({connected}, 0.48);
+    font-weight: 700;
+}}
+
+banner.velox-update-banner button:hover {{
+    background-color: alpha({connected}, 0.30);
+}}
 "#,
         window_bg = t.window_bg,
         sidebar_bg = t.sidebar_bg,
