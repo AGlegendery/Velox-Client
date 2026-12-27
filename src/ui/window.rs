@@ -47,6 +47,11 @@ pub struct WindowContext {
     up_bps: Rc<RefCell<u64>>,
     latency_ms: Rc<RefCell<Option<u32>>>,
     pending_save_creds: Rc<RefCell<Option<(String, SavedCredentials)>>>,
+    /// Temporary RAM-only credentials kept across a failed `pkexec` admin prompt
+    /// so the user doesn't have to re-type VPN credentials if sudo/polkit failed.
+    /// Still NEVER written to disk unless OpenVPN confirms `AuthSucceeded`!
+    session_retry_creds: Rc<RefCell<Option<(String, SavedCredentials, bool)>>>,
+    startup_error_msg: Rc<RefCell<Option<(String, String)>>>,
     last_attempted_user: Rc<RefCell<Option<String>>>,
     log_entries: Rc<RefCell<Vec<String>>>,
 
@@ -581,6 +586,8 @@ pub fn build_main_window(
         up_bps: Rc::new(RefCell::new(0)),
         latency_ms: Rc::new(RefCell::new(None)),
         pending_save_creds: Rc::new(RefCell::new(None)),
+        session_retry_creds: Rc::new(RefCell::new(None)),
+        startup_error_msg: Rc::new(RefCell::new(None)),
         last_attempted_user: Rc::new(RefCell::new(None)),
         log_entries: Rc::new(RefCell::new(Vec::new())),
         sidebar_page,
@@ -1135,7 +1142,21 @@ impl WindowContext {
             ConnectionState::Disconnected => {
                 self.hero_status_pill.set_text(s.status_disconnected);
                 self.hero_connect_btn.set_label(s.connect);
-                self.hero_banner_box.set_visible(false);
+                let err_for_this = self
+                    .startup_error_msg
+                    .borrow()
+                    .as_ref()
+                    .and_then(|(pid, msg)| if pid == &p.id { Some(msg.clone()) } else { None });
+                if let Some(err_txt) = err_for_this {
+                    self.hero_frame.add_css_class("state-reconnecting");
+                    self.hero_banner_box.add_css_class("velox-banner-error");
+                    self.hero_banner_icon
+                        .set_icon_name(Some("dialog-error-symbolic"));
+                    self.hero_banner_label.set_text(&err_txt);
+                    self.hero_banner_box.set_visible(true);
+                } else {
+                    self.hero_banner_box.set_visible(false);
+                }
                 self.highlight_lab_chip(None);
             }
             ConnectionState::Connecting => {
@@ -1310,6 +1331,23 @@ impl WindowContext {
         }
 
         if profile.requires_auth {
+            // If a previous pkexec admin prompt failed before OpenVPN even ran,
+            // reuse the just-entered RAM-only credentials without forcing re-typing!
+            let retry = {
+                let guard = self.session_retry_creds.borrow();
+                guard.as_ref().and_then(|(pid, c, save)| {
+                    if pid == &profile.id {
+                        Some((c.clone(), *save))
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some((retry_creds, wants_save)) = retry {
+                self.start_vpn_connect(&profile, Some(retry_creds), wants_save);
+                return;
+            }
+
             if profile.has_saved_credentials {
                 if let Some(saved) = self.cred_store.load(&profile.id) {
                     self.start_vpn_connect(&profile, Some(saved), false);
@@ -1372,6 +1410,13 @@ impl WindowContext {
         creds: Option<SavedCredentials>,
         wants_save_on_success: bool,
     ) {
+        *self.startup_error_msg.borrow_mut() = None;
+        if let Some(ref c) = creds {
+            *self.session_retry_creds.borrow_mut() =
+                Some((profile.id.clone(), c.clone(), wants_save_on_success));
+        } else {
+            *self.session_retry_creds.borrow_mut() = None;
+        }
         if wants_save_on_success {
             if let Some(ref c) = creds {
                 *self.pending_save_creds.borrow_mut() = Some((profile.id.clone(), c.clone()));
@@ -1401,6 +1446,8 @@ impl WindowContext {
 
     fn disconnect_current(&self) {
         *self.pending_save_creds.borrow_mut() = None;
+        *self.session_retry_creds.borrow_mut() = None;
+        *self.startup_error_msg.borrow_mut() = None;
         *self.connected_since.borrow_mut() = None;
         *self.down_bps.borrow_mut() = 0;
         *self.up_bps.borrow_mut() = 0;
@@ -1471,6 +1518,8 @@ impl WindowContext {
                 self.refresh_detail();
             }
             VpnEvent::AuthSucceeded { profile_id } => {
+                *self.session_retry_creds.borrow_mut() = None;
+                *self.startup_error_msg.borrow_mut() = None;
                 let pending = self.pending_save_creds.borrow_mut().take();
                 if let Some((pid, creds)) = pending {
                     if pid == profile_id {
@@ -1490,6 +1539,8 @@ impl WindowContext {
             VpnEvent::AuthFailed { profile_id, reason } => {
                 self.append_log(LogLevel::Error, &format!("Auth failed ({reason}) — credentials not saved"));
                 *self.pending_save_creds.borrow_mut() = None;
+                *self.session_retry_creds.borrow_mut() = None;
+                *self.startup_error_msg.borrow_mut() = None;
                 *self.conn_state.borrow_mut() = ConnectionState::AuthFailed;
                 *self.active_profile_id.borrow_mut() = None;
                 *self.connected_since.borrow_mut() = None;
@@ -1521,6 +1572,27 @@ impl WindowContext {
                     let s = strings(self.app_state.borrow().lang);
                     self.prompt_credentials_for(&p, Some(s.auth_err_banner));
                 }
+            }
+            VpnEvent::StartupError {
+                profile_id,
+                message,
+                is_admin_auth_error,
+            } => {
+                *self.conn_state.borrow_mut() = ConnectionState::Disconnected;
+                *self.active_profile_id.borrow_mut() = None;
+                *self.connected_since.borrow_mut() = None;
+                *self.down_bps.borrow_mut() = 0;
+                *self.up_bps.borrow_mut() = 0;
+                *self.latency_ms.borrow_mut() = None;
+                if !is_admin_auth_error {
+                    *self.session_retry_creds.borrow_mut() = None;
+                }
+                *self.startup_error_msg.borrow_mut() = Some((profile_id, message.clone()));
+                self.append_log(LogLevel::Error, &message);
+                self.particles.set_mode(ParticleMode::Idle);
+                self.show_toast(&message);
+                self.rebuild_sidebar();
+                self.refresh_detail();
             }
             VpnEvent::Telemetry {
                 profile_id,

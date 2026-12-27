@@ -275,22 +275,28 @@ fn run_openvpn_session(
         }
     };
 
-    // Drain stdout & stderr in lightweight background threads so any OpenVPN or pkexec
-    // startup error is surfaced directly in Live OpenVPN Log!
+    // Drain stdout & stderr in lightweight background threads and capture last error line
+    // so startup/pkexec errors surface immediately in the UI banner!
+    let last_err_line: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     if let Some(stdout) = child.stdout.take() {
         let tx_out = tx.clone();
+        let err_slot = last_err_line.clone();
         thread::spawn(move || {
             let reader = BufReader::new(stdout);
             for line in reader.lines().map_while(Result::ok) {
                 let trimmed = line.trim();
                 if !trimmed.is_empty() {
-                    let lvl = if trimmed.contains("error") || trimmed.contains("ERROR") || trimmed.contains("Exiting") {
-                        LogLevel::Error
-                    } else {
-                        LogLevel::Info
-                    };
+                    let is_err = trimmed.contains("error")
+                        || trimmed.contains("ERROR")
+                        || trimmed.contains("Exiting")
+                        || trimmed.contains("Not authorized");
+                    if is_err {
+                        if let Ok(mut g) = err_slot.lock() {
+                            *g = Some(trimmed.to_string());
+                        }
+                    }
                     let _ = tx_out.send(VpnEvent::Log {
-                        level: lvl,
+                        level: if is_err { LogLevel::Error } else { LogLevel::Info },
                         message: trimmed.to_string(),
                     });
                 }
@@ -299,11 +305,15 @@ fn run_openvpn_session(
     }
     if let Some(stderr) = child.stderr.take() {
         let tx_err = tx.clone();
+        let err_slot = last_err_line.clone();
         thread::spawn(move || {
             let reader = BufReader::new(stderr);
             for line in reader.lines().map_while(Result::ok) {
                 let trimmed = line.trim();
                 if !trimmed.is_empty() {
+                    if let Ok(mut g) = err_slot.lock() {
+                        *g = Some(trimmed.to_string());
+                    }
                     let _ = tx_err.send(VpnEvent::Log {
                         level: LogLevel::Error,
                         message: trimmed.to_string(),
@@ -317,18 +327,22 @@ fn run_openvpn_session(
         *guard = Some(child);
     }
 
-    // Wait up to 25 seconds for pkexec approval + OpenVPN management socket readiness
+    // Wait up to 45 seconds for pkexec approval + OpenVPN management socket readiness
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let deadline = Instant::now() + Duration::from_secs(25);
+    let deadline = Instant::now() + Duration::from_secs(45);
     let mut stream_opt = None;
+    let mut early_exit_code: Option<i32> = None;
 
     while Instant::now() < deadline && !stop.load(Ordering::SeqCst) {
         if let Ok(mut guard) = child_slot.lock() {
             if let Some(ref mut ch) = *guard {
                 if let Ok(Some(status)) = ch.try_wait() {
+                    early_exit_code = status.code();
+                    // Give stderr reader thread a brief moment to capture pkexec/openvpn's final line
+                    thread::sleep(Duration::from_millis(80));
                     emit_log(
                         LogLevel::Warn,
-                        format!("OpenVPN exited before connecting ({status}). Did you cancel authentication?"),
+                        format!("OpenVPN/pkexec exited before connecting ({status})."),
                     );
                     break;
                 }
@@ -344,11 +358,38 @@ fn run_openvpn_session(
     let _ = fs::remove_file(&pass_file);
 
     let Some(mut stream) = stream_opt else {
-        let _ = tx.send(VpnEvent::StateChanged {
-            profile_id,
-            state: ConnectionState::Disconnected,
-            just_disconnected: false,
-        });
+        if !stop.load(Ordering::SeqCst) {
+            let detail = last_err_line.lock().ok().and_then(|g| g.clone());
+            let (msg, is_admin_err) = match early_exit_code {
+                Some(126) => (
+                    "Administrator permission cancelled.".to_string(),
+                    true,
+                ),
+                Some(127) => (
+                    format!(
+                        "Administrator authentication failed (pkexec 127){}. Check your keyboard layout (EN) or wait if temporarily locked by pam_faillock.",
+                        detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default()
+                    ),
+                    true,
+                ),
+                Some(code) => (
+                    format!(
+                        "OpenVPN exited before connecting (code {code}){}.",
+                        detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default()
+                    ),
+                    false,
+                ),
+                None => (
+                    detail.unwrap_or_else(|| "Timed out waiting for admin permission or OpenVPN startup.".into()),
+                    true,
+                ),
+            };
+            let _ = tx.send(VpnEvent::StartupError {
+                profile_id,
+                message: msg,
+                is_admin_auth_error: is_admin_err,
+            });
+        }
         return;
     };
 

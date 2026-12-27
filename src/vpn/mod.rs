@@ -45,6 +45,13 @@ pub enum VpnEvent {
         profile_id: String,
         reason: String,
     },
+    /// Fired when pkexec/OpenVPN fails before even attempting VPN authentication
+    /// (e.g. wrong sudo password, polkit faillock, missing polkit agent, or bad config).
+    StartupError {
+        profile_id: String,
+        message: String,
+        is_admin_auth_error: bool,
+    },
     Telemetry {
         profile_id: String,
         down_bps: u64,
