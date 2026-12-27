@@ -4,7 +4,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-VERSION="${1:-0.2.2}"
+VERSION="${1:-0.2.3}"
 ARCH="${2:-amd64}"
 BIN_PATH="${3:-$ROOT_DIR/target/release/velox-vpn}"
 OUT_DIR="${4:-$ROOT_DIR/dist}"
@@ -22,12 +22,14 @@ STAGE="$WORK/root"
 mkdir -p \
     "$STAGE/usr/bin" \
     "$STAGE/usr/share/applications" \
+    "$STAGE/usr/share/icons/hicolor/scalable/apps" \
     "$STAGE/usr/share/polkit-1/actions" \
     "$STAGE/usr/share/metainfo" \
     "$STAGE/usr/share/doc/velox-vpn"
 
 install -Dm755 "$BIN_PATH" "$STAGE/usr/bin/velox-vpn"
 install -Dm644 "$ROOT_DIR/assets/velox-vpn.desktop" "$STAGE/usr/share/applications/velox-vpn.desktop"
+install -Dm644 "$ROOT_DIR/assets/velox-vpn.svg" "$STAGE/usr/share/icons/hicolor/scalable/apps/velox-vpn.svg"
 install -Dm644 "$ROOT_DIR/assets/io.github.veloxvpn.policy" "$STAGE/usr/share/polkit-1/actions/io.github.veloxvpn.policy"
 install -Dm644 "$ROOT_DIR/assets/io.github.veloxvpn.Client.metainfo.xml" "$STAGE/usr/share/metainfo/io.github.veloxvpn.Client.metainfo.xml"
 install -Dm644 "$ROOT_DIR/LICENSE" "$STAGE/usr/share/doc/velox-vpn/copyright"

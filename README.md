@@ -85,6 +85,7 @@ Inside the enchanted Adwaita Hero Card, a subtle hardware-composited **60fps Cai
 - **Launch on Login & Auto-Connect**: Standard XDG Autostart (`~/.config/autostart/velox-vpn.desktop`) starting minimized to tray, plus optional automatic 1-click connection on startup.
 - **Automatic Missing-OpenVPN Detection & 1-Click Installer**: If `openvpn` isn't installed yet on your Linux system, VeloxVPN detects your distro & package manager (`pacman`, `apt`, `dnf`, `zypper`, `xbps-install`, `apk`, `rpm-ostree`, NixOS), shows a clear top warning banner with a copyable terminal command, and lets you install OpenVPN automatically in one click with live terminal progress.
 - **Built-in SHA-256 Verified Auto-Updater**: Checks GitHub Releases silently on startup (toggleable in Settings + manual *Check Now* button), shows a native emerald Update Banner & Software Update dialog with release notes, verifies downloads cryptographically against `SHA256SUMS.txt`, atomically updates `.deb` / system / local binaries, and relaunches in one click.
+- **Single-Instance & Automatic Desktop Entry**: Enforces strict single-instance execution via D-Bus (`io.github.veloxvpn.Client`) so re-launching brings your running or tray-minimized window right to front without conflicting tunnels; on first run, automatically installs `~/.local/share/applications/velox-vpn.desktop` and its vector app icon with zero sudo required.
 
 ### 5. Enchanted Adwaita Native + 6 Live Themes + English & فارسی (RTL)
 Open the **2×3 Live Appearance & Themes Gallery** to preview and switch palettes instantaneously without restarting:
@@ -139,12 +140,12 @@ Instant **English / فارسی (RTL)** toggle in the headerbar with native Pango
 
 ## Installation
 
-### Option 1: Prebuilt Debian / Ubuntu `.deb` Package (`v0.2.2`)
+### Option 1: Prebuilt Debian / Ubuntu `.deb` Package (`v0.2.3`)
 
-Download `velox-vpn_0.2.2_amd64.deb` from [GitHub Releases](https://github.com/AGlegendery/Velox-Client/releases/latest) and install with one command:
+Download `velox-vpn_0.2.3_amd64.deb` from [GitHub Releases](https://github.com/AGlegendery/Velox-Client/releases/latest) and install with one command:
 
 ```bash
-sudo apt install ./velox-vpn_0.2.2_amd64.deb
+sudo apt install ./velox-vpn_0.2.3_amd64.deb
 ```
 
 ### Option 2: Arch Linux (`PKGBUILD` / AUR)
@@ -155,12 +156,12 @@ cd Velox-Client/packaging/aur
 makepkg -si
 ```
 
-### Option 3: Prebuilt Universal Linux `x86_64` Tarball (`v0.2.2`)
+### Option 3: Prebuilt Universal Linux `x86_64` Tarball (`v0.2.3`)
 
-Grab `velox-vpn-v0.2.2-linux-x86_64.tar.gz` from [GitHub Releases](https://github.com/AGlegendery/Velox-Client/releases/latest):
+Grab `velox-vpn-v0.2.3-linux-x86_64.tar.gz` from [GitHub Releases](https://github.com/AGlegendery/Velox-Client/releases/latest):
 
 ```bash
-tar -xzf velox-vpn-v0.2.2-linux-x86_64.tar.gz
+tar -xzf velox-vpn-v0.2.3-linux-x86_64.tar.gz
 sudo install -Dm755 velox-vpn /usr/local/bin/velox-vpn
 sudo install -Dm644 velox-vpn.desktop /usr/share/applications/velox-vpn.desktop
 sudo install -Dm644 io.github.veloxvpn.policy /usr/share/polkit-1/actions/io.github.veloxvpn.policy
@@ -215,6 +216,7 @@ src/
 ├── system/
 │   ├── autostart.rs         # Cross-distro XDG Autostart (~/.config/autostart/velox-vpn.desktop)
 │   ├── deps.rs              # Cross-distro missing-OpenVPN detector & pkexec 1-click installer
+│   ├── desktop_entry.rs     # First-run XDG .desktop launcher & scalable SVG icon auto-installer
 │   └── updater.rs           # GitHub Releases auto-updater with SHA-256 verification & atomic swap
 ├── storage/
 │   ├── state.rs             # Profiles, Kill Switch, tray/autostart & stateful save_credentials_default

@@ -491,6 +491,13 @@ fn run_update_pipeline(
                     shell_quote(&metainfo)
                 ));
             }
+            let icon = extract_dir.join("velox-vpn.svg");
+            if icon.exists() {
+                script_lines.push(format!(
+                    "install -Dm644 {} /usr/share/icons/hicolor/scalable/apps/velox-vpn.svg",
+                    shell_quote(&icon)
+                ));
+            }
             fs::write(&install_script, script_lines.join("\n") + "\n")
                 .map_err(|e| format!("Failed creating install script: {e}"))?;
             fs::set_permissions(&install_script, fs::Permissions::from_mode(0o755))
@@ -511,9 +518,12 @@ fn run_update_pipeline(
     }
 }
 
-/// Spawns the freshly installed VeloxVPN binary so the user can restart cleanly with 1 click.
+/// Spawns the freshly installed VeloxVPN binary passing `--wait-for-pid <old_pid>` so
+/// single-instance registration hands off cleanly once the old process exits.
 pub fn relaunch_app(exe_path: &Path) -> Result<(), String> {
+    let my_pid = std::process::id().to_string();
     Command::new(exe_path)
+        .args(["--wait-for-pid", &my_pid])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

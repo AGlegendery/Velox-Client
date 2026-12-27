@@ -1122,6 +1122,14 @@ pub fn build_main_window(
         window.add_action(&act_about);
     }
 
+    // Keep System Tray Show/Hide label synced when single-instance activation reveals the window
+    {
+        let c = ctx.clone();
+        window.connect_visible_notify(move |_| {
+            c.sync_tray();
+        });
+    }
+
     // Close-to-Tray vs Clean Quit
     {
         let c = ctx.clone();

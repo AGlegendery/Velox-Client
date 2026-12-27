@@ -56,9 +56,10 @@ pub fn set_enabled_at(
          Name=VeloxVPN\n\
          Comment=Native Linux OpenVPN client\n\
          Exec={exec_cmd}\n\
-         Icon=network-vpn-symbolic\n\
+         Icon=velox-vpn\n\
          Terminal=false\n\
-         Categories=Network;Utility;GTK;\n\
+         StartupWMClass=io.github.veloxvpn.Client\n\
+         Categories=Network;RemoteAccess;GTK;\n\
          X-GNOME-Autostart-enabled=true\n"
     );
 

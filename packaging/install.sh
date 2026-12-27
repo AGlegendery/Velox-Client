@@ -14,6 +14,7 @@ fi
 echo "==> Installing VeloxVPN binary, launcher, metainfo, and Polkit policy..."
 sudo install -Dm755 "$BIN" /usr/local/bin/velox-vpn
 sudo install -Dm644 "$ROOT_DIR/assets/velox-vpn.desktop" /usr/share/applications/velox-vpn.desktop
+sudo install -Dm644 "$ROOT_DIR/assets/velox-vpn.svg" /usr/share/icons/hicolor/scalable/apps/velox-vpn.svg
 sudo install -Dm644 "$ROOT_DIR/assets/io.github.veloxvpn.policy" /usr/share/polkit-1/actions/io.github.veloxvpn.policy
 sudo install -Dm644 "$ROOT_DIR/assets/io.github.veloxvpn.Client.metainfo.xml" /usr/share/metainfo/io.github.veloxvpn.Client.metainfo.xml
 
