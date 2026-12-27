@@ -1,0 +1,38 @@
+id: io.github.veloxvpn.Client
+runtime: org.gnome.Platform
+runtime-version: '47'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: velox-vpn
+
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # System Tray (StatusNotifierItem / Ayatana) & Secret Service Keyring
+  - --talk-name=org.kde.StatusNotifierWatcher
+  - --own-name=org.kde.StatusNotifierItem-*
+  - --talk-name=org.freedesktop.secrets
+  # Launch host openvpn & pkexec via flatpak-spawn when sandboxed
+  - --talk-name=org.freedesktop.Flatpak
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/velox-vpn/cargo
+
+modules:
+  - name: velox-vpn
+    buildsystem: simple
+    build-commands:
+      - cargo build --release --offline
+      - install -Dm755 target/release/velox-vpn /app/bin/velox-vpn
+      - install -Dm644 assets/velox-vpn.desktop /app/share/applications/io.github.veloxvpn.Client.desktop
+      - install -Dm644 assets/io.github.veloxvpn.Client.metainfo.xml /app/share/metainfo/io.github.veloxvpn.Client.metainfo.xml
+      - install -Dm644 LICENSE /app/share/licenses/velox-vpn/LICENSE
+    sources:
+      - type: dir
+        path: ../..

@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.veloxvpn.Client</id>
+  <name>VeloxVPN</name>
+  <summary>Lightweight native Linux OpenVPN GUI client in Rust</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="io.github.aglegendery">
+    <name>AGlegend</name>
+  </developer>
+  <description>
+    <p>
+      VeloxVPN is a fast, native Linux OpenVPN client built in Rust with GTK4 and Libadwaita.
+      Drop any .ovpn file onto the window and connect in one click — with automatic Windows-to-Linux
+      config compatibility fixes, smart Keyring credential memory, native System Tray integration,
+      nftables firewall Kill Switch, 6 live enchanted themes, and full English &amp; Persian (RTL) support.
+    </p>
+  </description>
+  <launchable type="desktop-id">velox-vpn.desktop</launchable>
+  <url type="homepage">https://github.com/AGlegendery/Velox-Client</url>
+  <url type="bugtracker">https://github.com/AGlegendery/Velox-Client/issues</url>
+  <releases>
+    <release version="0.2.0" date="2026-12-27">
+      <description>
+        <p>Added native System Tray (StatusNotifierItem), nftables firewall Kill Switch, XDG Autostart &amp; Auto-Connect, and Arch AUR / Debian .deb / Flatpak packaging.</p>
+      </description>
+    </release>
+    <release version="0.1.0" date="2026-12-27">
+      <description>
+        <p>Initial base release with Enchanted Adwaita Native UI, 6 live themes, 60fps particle physics, Windows .ovpn auto-compat, and smart Keyring auth.</p>
+      </description>
+    </release>
+  </releases>
+  <content_rating type="oars-1.1" />
+</component>

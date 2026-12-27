@@ -32,11 +32,23 @@ pub struct AppState {
     pub lang: Lang,
     pub dns_guard: bool,
     pub auto_reconnect: bool,
+    #[serde(default)]
+    pub kill_switch: bool,
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+    #[serde(default)]
+    pub autostart_enabled: bool,
+    #[serde(default)]
+    pub auto_connect_on_startup: bool,
     /// Exact user requirement:
     /// - Starts `true` (checked by default) on first run.
     /// - If the user unchecks it, persists as `false` so next prompt stays unchecked.
     /// - If the user checks it again, persists as `true`.
     pub save_credentials_default: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppState {
@@ -48,6 +60,10 @@ impl Default for AppState {
             lang: Lang::En,
             dns_guard: true,
             auto_reconnect: true,
+            kill_switch: false,
+            close_to_tray: true,
+            autostart_enabled: false,
+            auto_connect_on_startup: false,
             save_credentials_default: true,
         }
     }

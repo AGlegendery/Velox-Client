@@ -2,80 +2,177 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
-/// Writes a self-contained cross-distro OpenVPN --up/--down DNS helper script
-/// that automatically supports:
-/// 1. systemd-resolved (`resolvectl`) — Arch, Fedora, Ubuntu 20+, Pop!_OS
-/// 2. openresolv / resolvconf (`resolvconf`) — Debian, Void, Gentoo
-/// 3. Clean `/etc/resolv.conf` backup & restore fallback — Alpine, minimal distros
-pub fn ensure_dns_helper_script(runtime_dir: &PathBuf) -> Result<PathBuf, String> {
+/// Writes a self-contained cross-distro OpenVPN `--up`/`--down` network helper script
+/// handling BOTH:
+/// 1. DNS Leak Protection (`resolvectl` / `resolvconf` / safe `/etc/resolv.conf` backup & restore)
+/// 2. Firewall Kill Switch (`nftables` `table inet velox_killswitch` with `iptables` fallback)
+///
+/// Running inside OpenVPN's elevated lifecycle guarantees zero extra `pkexec` prompts
+/// and automatic teardown when the tunnel exits.
+pub fn ensure_net_helper_script(
+    runtime_dir: &PathBuf,
+    enable_dns_guard: bool,
+    enable_kill_switch: bool,
+) -> Result<PathBuf, String> {
     fs::create_dir_all(runtime_dir).map_err(|e| format!("Failed creating runtime dir: {e}"))?;
-    let script_path = runtime_dir.join("velox-dns-helper.sh");
+    let script_path = runtime_dir.join("velox-net-helper.sh");
 
-    let script = r##"#!/usr/bin/env bash
+    let dns_flag = if enable_dns_guard { "1" } else { "0" };
+    let ks_flag = if enable_kill_switch { "1" } else { "0" };
+
+    let script = format!(
+        r##"#!/usr/bin/env bash
 set -euo pipefail
 
-ACTION="${script_type:-up}"
-IFACE="${dev:-tun0}"
-BACKUP="/tmp/velox-vpn-resolv-${IFACE}.bak"
+ACTION="${{script_type:-up}}"
+IFACE="${{dev:-tun0}}"
+BACKUP="/tmp/velox-vpn-resolv-${{IFACE}}.bak"
+VELOX_DNS_GUARD="{dns_flag}"
+VELOX_KILL_SWITCH="{ks_flag}"
+NFT_TABLE="velox_killswitch"
 
-DNS_SERVERS=()
-DOMAINS=()
+apply_dns() {{
+    local DNS_SERVERS=()
+    local DOMAINS=()
+    for var in $(compgen -v foreign_option_ || true); do
+        val="${{!var}}"
+        if [[ "$val" =~ ^dhcp-option[[:space:]]+DNS[[:space:]]+([^[:space:]]+)$ ]]; then
+            DNS_SERVERS+=("${{BASH_REMATCH[1]}}")
+        elif [[ "$val" =~ ^dhcp-option[[:space:]]+DOMAIN[[:space:]]+([^[:space:]]+)$ ]]; then
+            DOMAINS+=("${{BASH_REMATCH[1]}}")
+        fi
+    done
 
-# OpenVPN passes pushed options as foreign_option_1, foreign_option_2, ...
-for var in $(compgen -v foreign_option_ || true); do
-    val="${!var}"
-    if [[ "$val" =~ ^dhcp-option[[:space:]]+DNS[[:space:]]+([^[:space:]]+)$ ]]; then
-        DNS_SERVERS+=("${BASH_REMATCH[1]}")
-    elif [[ "$val" =~ ^dhcp-option[[:space:]]+DOMAIN[[:space:]]+([^[:space:]]+)$ ]]; then
-        DOMAINS+=("${BASH_REMATCH[1]}")
-    fi
-done
-
-if command -v resolvectl >/dev/null 2>&1 && systemctl is-active --quiet systemd-resolved 2>/dev/null; then
-    if [[ "$ACTION" == "up" ]]; then
-        if (( ${#DNS_SERVERS[@]} > 0 )); then
-            resolvectl dns "$IFACE" "${DNS_SERVERS[@]}" || true
-            if (( ${#DOMAINS[@]} > 0 )); then
-                resolvectl domain "$IFACE" "${DOMAINS[@]}" "~." || true
-            else
-                resolvectl domain "$IFACE" "~." || true
+    if command -v resolvectl >/dev/null 2>&1 && systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+        if [[ "$ACTION" == "up" ]]; then
+            if (( ${{#DNS_SERVERS[@]}} > 0 )); then
+                resolvectl dns "$IFACE" "${{DNS_SERVERS[@]}}" || true
+                if (( ${{#DOMAINS[@]}} > 0 )); then
+                    resolvectl domain "$IFACE" "${{DOMAINS[@]}}" "~." || true
+                else
+                    resolvectl domain "$IFACE" "~." || true
+                fi
+                resolvectl default-route "$IFACE" true || true
             fi
-            resolvectl default-route "$IFACE" true || true
+        else
+            resolvectl revert "$IFACE" || true
+        fi
+    elif command -v resolvconf >/dev/null 2>&1; then
+        if [[ "$ACTION" == "up" ]]; then
+            if (( ${{#DNS_SERVERS[@]}} > 0 )); then
+                {{
+                    for d in "${{DOMAINS[@]}}"; do echo "search $d"; done
+                    for s in "${{DNS_SERVERS[@]}}"; do echo "nameserver $s"; done
+                }} | resolvconf -a "${{IFACE}}.velox" || true
+            fi
+        else
+            resolvconf -d "${{IFACE}}.velox" || true
         fi
     else
-        resolvectl revert "$IFACE" || true
+        if [[ "$ACTION" == "up" ]]; then
+            if (( ${{#DNS_SERVERS[@]}} > 0 )); then
+                [[ -f /etc/resolv.conf && ! -f "$BACKUP" ]] && cp /etc/resolv.conf "$BACKUP" || true
+                {{
+                    echo "# Managed by VeloxVPN ($IFACE)"
+                    for d in "${{DOMAINS[@]}}"; do echo "search $d"; done
+                    for s in "${{DNS_SERVERS[@]}}"; do echo "nameserver $s"; done
+                }} > /etc/resolv.conf
+            fi
+        else
+            if [[ -f "$BACKUP" ]]; then
+                mv "$BACKUP" /etc/resolv.conf || true
+            fi
+        fi
     fi
-elif command -v resolvconf >/dev/null 2>&1; then
-    if [[ "$ACTION" == "up" ]]; then
-        if (( ${#DNS_SERVERS[@]} > 0 )); then
-            {
-                for d in "${DOMAINS[@]}"; do echo "search $d"; done
-                for s in "${DNS_SERVERS[@]}"; do echo "nameserver $s"; done
-            } | resolvconf -a "${IFACE}.velox" || true
+}}
+
+arm_killswitch() {{
+    local REMOTE_IP="${{trusted_ip:-${{untrusted_ip:-}}}}"
+    local REMOTE_PORT="${{trusted_port:-${{untrusted_port:-}}}}"
+    local RAW_PROTO="${{proto_1:-udp}}"
+    local PROTO="udp"
+    [[ "$RAW_PROTO" == tcp* ]] && PROTO="tcp"
+
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table inet "$NFT_TABLE" 2>/dev/null || true
+        local EP_RULE=""
+        if [[ -n "$REMOTE_IP" && -n "$REMOTE_PORT" ]]; then
+            if [[ "$REMOTE_IP" == *:* ]]; then
+                EP_RULE="ip6 daddr $REMOTE_IP $PROTO dport $REMOTE_PORT accept"
+            else
+                EP_RULE="ip daddr $REMOTE_IP $PROTO dport $REMOTE_PORT accept"
+            fi
+        elif [[ -n "$REMOTE_IP" ]]; then
+            if [[ "$REMOTE_IP" == *:* ]]; then
+                EP_RULE="ip6 daddr $REMOTE_IP accept"
+            else
+                EP_RULE="ip daddr $REMOTE_IP accept"
+            fi
         fi
-    else
-        resolvconf -d "${IFACE}.velox" || true
+
+        nft -f - <<EOF || true
+table inet $NFT_TABLE {{
+    chain output {{
+        type filter hook output priority 0; policy drop;
+        oifname "lo" accept
+        oifname "$IFACE" accept
+        oifname "tun*" accept
+        oifname "tap*" accept
+        ct state established,related accept
+        $EP_RULE
+        ip daddr {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 }} accept
+        ip6 daddr {{ fe80::/10, fc00::/7 }} accept
+        udp dport {{ 67, 68 }} accept
+    }}
+}}
+EOF
+    elif command -v iptables >/dev/null 2>&1; then
+        iptables -N VELOX_KS 2>/dev/null || iptables -F VELOX_KS
+        iptables -A VELOX_KS -o lo -j ACCEPT
+        iptables -A VELOX_KS -o "$IFACE" -j ACCEPT
+        iptables -A VELOX_KS -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+        if [[ -n "$REMOTE_IP" && "$REMOTE_IP" != *:* ]]; then
+            if [[ -n "$REMOTE_PORT" ]]; then
+                iptables -A VELOX_KS -d "$REMOTE_IP" -p "$PROTO" --dport "$REMOTE_PORT" -j ACCEPT
+            else
+                iptables -A VELOX_KS -d "$REMOTE_IP" -j ACCEPT
+            fi
+        fi
+        iptables -A VELOX_KS -d 10.0.0.0/8 -j ACCEPT
+        iptables -A VELOX_KS -d 172.16.0.0/12 -j ACCEPT
+        iptables -A VELOX_KS -d 192.168.0.0/16 -j ACCEPT
+        iptables -A VELOX_KS -j DROP
+        iptables -C OUTPUT -j VELOX_KS 2>/dev/null || iptables -I OUTPUT 1 -j VELOX_KS
     fi
-else
+}}
+
+disarm_killswitch() {{
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table inet "$NFT_TABLE" 2>/dev/null || true
+    fi
+    if command -v iptables >/dev/null 2>&1; then
+        iptables -D OUTPUT -j VELOX_KS 2>/dev/null || true
+        iptables -F VELOX_KS 2>/dev/null || true
+        iptables -X VELOX_KS 2>/dev/null || true
+    fi
+}}
+
+if [[ "$VELOX_DNS_GUARD" == "1" ]]; then
+    apply_dns
+fi
+
+if [[ "$VELOX_KILL_SWITCH" == "1" ]]; then
     if [[ "$ACTION" == "up" ]]; then
-        if (( ${#DNS_SERVERS[@]} > 0 )); then
-            [[ -f /etc/resolv.conf && ! -f "$BACKUP" ]] && cp /etc/resolv.conf "$BACKUP" || true
-            {
-                echo "# Managed by VeloxVPN ($IFACE)"
-                for d in "${DOMAINS[@]}"; do echo "search $d"; done
-                for s in "${DNS_SERVERS[@]}"; do echo "nameserver $s"; done
-            } > /etc/resolv.conf
-        fi
+        arm_killswitch
     else
-        if [[ -f "$BACKUP" ]]; then
-            mv "$BACKUP" /etc/resolv.conf || true
-        fi
+        disarm_killswitch
     fi
 fi
-"##;
+"##
+    );
 
-    fs::write(&script_path, script).map_err(|e| format!("Failed writing DNS script: {e}"))?;
+    fs::write(&script_path, script).map_err(|e| format!("Failed writing network helper: {e}"))?;
     fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))
-        .map_err(|e| format!("Failed setting DNS script permissions: {e}"))?;
+        .map_err(|e| format!("Failed setting network helper permissions: {e}"))?;
     Ok(script_path)
 }

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::storage::credentials::SavedCredentials;
 use crate::storage::state::VpnProfile;
-use crate::vpn::dns::ensure_dns_helper_script;
+use crate::vpn::dns::ensure_net_helper_script;
 use crate::vpn::{ConnectionState, LogLevel, VpnEvent};
 
 pub struct RealOpenVpnEngine {
@@ -39,6 +39,7 @@ impl RealOpenVpnEngine {
         profile: VpnProfile,
         creds: Option<SavedCredentials>,
         dns_guard: bool,
+        kill_switch: bool,
         auto_reconnect: bool,
     ) {
         self.disconnect(false);
@@ -56,6 +57,7 @@ impl RealOpenVpnEngine {
                 profile,
                 creds,
                 dns_guard,
+                kill_switch,
                 auto_reconnect,
                 stop,
                 tx,
@@ -128,6 +130,7 @@ fn run_openvpn_session(
     profile: VpnProfile,
     creds: Option<SavedCredentials>,
     dns_guard: bool,
+    kill_switch: bool,
     auto_reconnect: bool,
     stop: Arc<AtomicBool>,
     tx: Sender<VpnEvent>,
@@ -191,8 +194,8 @@ fn run_openvpn_session(
         let _ = writeln!(f, "{mgmt_secret}");
     }
 
-    let dns_script = if dns_guard {
-        ensure_dns_helper_script(&rt_dir).ok()
+    let net_script = if dns_guard || kill_switch {
+        ensure_net_helper_script(&rt_dir, dns_guard, kill_switch).ok()
     } else {
         None
     };
@@ -219,7 +222,7 @@ fn run_openvpn_session(
         ovpn_args.push("--disable-dco".into());
     }
 
-    if let Some(ref script) = dns_script {
+    if let Some(ref script) = net_script {
         let sp = script.to_string_lossy().into_owned();
         ovpn_args.extend([
             "--script-security".into(),
@@ -229,6 +232,12 @@ fn run_openvpn_session(
             "--down".into(),
             sp,
         ]);
+        if kill_switch {
+            emit_log(
+                LogLevel::Info,
+                "Firewall Kill Switch (nftables) will arm automatically on tunnel UP.".into(),
+            );
+        }
     }
 
     emit_log(

@@ -18,12 +18,15 @@ use std::time::{Duration, Instant};
 use crate::i18n::{pango_escape, strings, Lang};
 use crate::storage::credentials::{CredentialStore, SavedCredentials};
 use crate::storage::state::{AppState, VpnProfile};
+use crate::system::autostart;
 use crate::ui::auth_dialog::show_auth_dialog;
 use crate::ui::import_dialog::show_import_dialog;
 use crate::ui::particles::{ParticleCanvas, ParticleMode};
 use crate::ui::theme_dialog::show_theme_gallery;
 use crate::ui::themes::{apply_theme, find_theme};
+use crate::ui::tray::{SystemTray, TrayCommand, TrayProfileItem, TraySnapshot};
 use crate::vpn::config::{import_parsed_profile, parse_ovpn_file, parse_ovpn_str};
+use crate::vpn::killswitch::emergency_disable_killswitch;
 use crate::vpn::{ConnectionState, LabNetworkPreset, LogLevel, VpnController, VpnEvent};
 
 #[derive(Clone)]
@@ -36,7 +39,10 @@ pub struct WindowContext {
     app_state: Rc<RefCell<AppState>>,
     cred_store: Rc<CredentialStore>,
     vpn: Rc<RefCell<VpnController>>,
+    tray: Rc<RefCell<Option<SystemTray>>>,
     lab_mode: Rc<RefCell<bool>>,
+    force_quit: Rc<RefCell<bool>>,
+    quit_on_close_flag: bool,
 
     // Live runtime state
     conn_state: Rc<RefCell<ConnectionState>>,
@@ -80,6 +86,7 @@ pub struct WindowContext {
     particles: ParticleCanvas,
     hero_status_pill: Label,
     hero_proto_pill: Label,
+    hero_ks_pill: Label,
     hero_title: Label,
     hero_subtitle: Label,
     hero_connect_btn: Button,
@@ -102,7 +109,13 @@ pub struct WindowContext {
     row_creds: adw::ActionRow,
     forget_creds_btn: Button,
     row_dns_guard: adw::SwitchRow,
+    row_kill_switch: adw::SwitchRow,
     row_auto_reconnect: adw::SwitchRow,
+
+    group_system: adw::PreferencesGroup,
+    row_close_to_tray: adw::SwitchRow,
+    row_autostart: adw::SwitchRow,
+    row_auto_connect: adw::SwitchRow,
 
     group_compat: adw::PreferencesGroup,
     row_compat_fixes: adw::ActionRow,
@@ -119,10 +132,14 @@ pub struct WindowContext {
 pub fn build_main_window(
     app: &adw::Application,
     start_in_lab: bool,
+    start_minimized: bool,
+    quit_on_close_flag: bool,
     override_theme: Option<String>,
     override_lang: Option<Lang>,
 ) -> adw::ApplicationWindow {
     let mut loaded_state = AppState::load();
+    // Sync persisted autostart toggle with actual XDG autostart desktop file on disk
+    loaded_state.autostart_enabled = autostart::is_enabled();
     if let Some(t) = override_theme {
         loaded_state.theme_id = t;
     }
@@ -240,8 +257,14 @@ pub fn build_main_window(
 
     // Primary App Menu
     let menu = gio::Menu::new();
-    menu.append(Some(s.lab_menu_toggle), Some("win.toggle-lab"));
-    menu.append(Some("About VeloxVPN"), Some("win.about"));
+    let sec1 = gio::Menu::new();
+    sec1.append(Some(s.lab_menu_toggle), Some("win.toggle-lab"));
+    sec1.append(Some(s.menu_reset_ks), Some("win.reset-killswitch"));
+    menu.append_section(None, &sec1);
+    let sec2 = gio::Menu::new();
+    sec2.append(Some("About VeloxVPN"), Some("win.about"));
+    sec2.append(Some(s.menu_quit), Some("win.quit"));
+    menu.append_section(None, &sec2);
     let app_menu_btn = MenuButton::builder()
         .icon_name("open-menu-symbolic")
         .menu_model(&menu)
@@ -346,8 +369,13 @@ pub fn build_main_window(
     let hero_proto_pill = Label::new(Some("UDP · 1194"));
     hero_proto_pill.add_css_class("velox-status-pill");
     hero_proto_pill.add_css_class("velox-mono");
+    let hero_ks_pill = Label::new(Some(s.badge_kill_switch));
+    hero_ks_pill.add_css_class("velox-status-pill");
+    hero_ks_pill.add_css_class("connected");
+    hero_ks_pill.set_visible(false);
     hero_badges.append(&hero_status_pill);
     hero_badges.append(&hero_proto_pill);
+    hero_badges.append(&hero_ks_pill);
     hero_content.append(&hero_badges);
 
     // Middle row: Location Title + Connect Pill Button
@@ -478,6 +506,12 @@ pub fn build_main_window(
         .active(app_state.borrow().dns_guard)
         .build();
 
+    let row_kill_switch = adw::SwitchRow::builder()
+        .title(&pango_escape(s.row_kill_switch))
+        .subtitle(&pango_escape(s.row_kill_switch_sub))
+        .active(app_state.borrow().kill_switch)
+        .build();
+
     let row_auto_reconnect = adw::SwitchRow::builder()
         .title(&pango_escape(s.row_auto_reconnect))
         .subtitle(&pango_escape(s.row_auto_reconnect_sub))
@@ -486,8 +520,39 @@ pub fn build_main_window(
 
     group_security.add(&row_creds);
     group_security.add(&row_dns_guard);
+    group_security.add(&row_kill_switch);
     group_security.add(&row_auto_reconnect);
     detail_vbox.append(&group_security);
+
+    // =========================================================================
+    // PREFERENCES GROUP 2B: SYSTEM TRAY & STARTUP
+    // =========================================================================
+    let group_system = adw::PreferencesGroup::builder()
+        .title(&pango_escape(s.group_system))
+        .build();
+
+    let row_close_to_tray = adw::SwitchRow::builder()
+        .title(&pango_escape(s.row_close_to_tray))
+        .subtitle(&pango_escape(s.row_close_to_tray_sub))
+        .active(app_state.borrow().close_to_tray)
+        .build();
+
+    let row_autostart = adw::SwitchRow::builder()
+        .title(&pango_escape(s.row_autostart))
+        .subtitle(&pango_escape(s.row_autostart_sub))
+        .active(app_state.borrow().autostart_enabled)
+        .build();
+
+    let row_auto_connect = adw::SwitchRow::builder()
+        .title(&pango_escape(s.row_auto_connect))
+        .subtitle(&pango_escape(s.row_auto_connect_sub))
+        .active(app_state.borrow().auto_connect_on_startup)
+        .build();
+
+    group_system.add(&row_close_to_tray);
+    group_system.add(&row_autostart);
+    group_system.add(&row_auto_connect);
+    detail_vbox.append(&group_system);
 
     // =========================================================================
     // PREFERENCES GROUP 3: COMPATIBILITY & LIVE LOGS
@@ -577,7 +642,10 @@ pub fn build_main_window(
         app_state,
         cred_store,
         vpn,
+        tray: Rc::new(RefCell::new(None)),
         lab_mode,
+        force_quit: Rc::new(RefCell::new(false)),
+        quit_on_close_flag,
         conn_state: Rc::new(RefCell::new(ConnectionState::Disconnected)),
         active_profile_id: Rc::new(RefCell::new(None)),
         connected_since: Rc::new(RefCell::new(None)),
@@ -611,6 +679,7 @@ pub fn build_main_window(
         particles,
         hero_status_pill,
         hero_proto_pill,
+        hero_ks_pill,
         hero_title,
         hero_subtitle,
         hero_connect_btn,
@@ -630,7 +699,12 @@ pub fn build_main_window(
         row_creds,
         forget_creds_btn,
         row_dns_guard,
+        row_kill_switch,
         row_auto_reconnect,
+        group_system,
+        row_close_to_tray,
+        row_autostart,
+        row_auto_connect,
         group_compat,
         row_compat_fixes,
         row_logs_expander,
@@ -644,6 +718,16 @@ pub fn build_main_window(
 
     ctx.rebuild_sidebar();
     ctx.refresh_detail();
+
+    // Start native Linux System Tray (org.kde.StatusNotifierItem + com.canonical.dbusmenu)
+    {
+        let c_tray = ctx.clone();
+        let tray = SystemTray::start(move |cmd| {
+            c_tray.handle_tray_command(cmd);
+        });
+        *ctx.tray.borrow_mut() = Some(tray);
+        ctx.sync_tray();
+    }
 
     // Theme Gallery Dialog Button
     {
@@ -745,11 +829,71 @@ pub fn build_main_window(
     }
     {
         let c = ctx.clone();
+        ctx.row_kill_switch.connect_active_notify(move |sw| {
+            if *c.suppress_switch_signal.borrow() {
+                return;
+            }
+            c.app_state.borrow_mut().kill_switch = sw.is_active();
+            c.app_state.borrow().save();
+            c.refresh_detail();
+            c.sync_tray();
+        });
+    }
+    {
+        let c = ctx.clone();
         ctx.row_auto_reconnect.connect_active_notify(move |sw| {
             if *c.suppress_switch_signal.borrow() {
                 return;
             }
             c.app_state.borrow_mut().auto_reconnect = sw.is_active();
+            c.app_state.borrow().save();
+        });
+    }
+    {
+        let c = ctx.clone();
+        ctx.row_close_to_tray.connect_active_notify(move |sw| {
+            if *c.suppress_switch_signal.borrow() {
+                return;
+            }
+            c.app_state.borrow_mut().close_to_tray = sw.is_active();
+            c.app_state.borrow().save();
+        });
+    }
+    {
+        let c = ctx.clone();
+        ctx.row_autostart.connect_active_notify(move |sw| {
+            if *c.suppress_switch_signal.borrow() {
+                return;
+            }
+            let enabled = sw.is_active();
+            let minimize = c.app_state.borrow().close_to_tray;
+            match autostart::set_enabled(enabled, minimize) {
+                Ok(()) => {
+                    c.app_state.borrow_mut().autostart_enabled = enabled;
+                    c.app_state.borrow().save();
+                    let s = strings(c.app_state.borrow().lang);
+                    c.show_toast(if enabled {
+                        s.toast_autostart_on
+                    } else {
+                        s.toast_autostart_off
+                    });
+                }
+                Err(e) => {
+                    *c.suppress_switch_signal.borrow_mut() = true;
+                    sw.set_active(!enabled);
+                    *c.suppress_switch_signal.borrow_mut() = false;
+                    c.show_toast(&e);
+                }
+            }
+        });
+    }
+    {
+        let c = ctx.clone();
+        ctx.row_auto_connect.connect_active_notify(move |sw| {
+            if *c.suppress_switch_signal.borrow() {
+                return;
+            }
+            c.app_state.borrow_mut().auto_connect_on_startup = sw.is_active();
             c.app_state.borrow().save();
         });
     }
@@ -845,6 +989,26 @@ pub fn build_main_window(
         window.add_action(&act_lab);
     }
     {
+        let act_ks = gio::SimpleAction::new("reset-killswitch", None);
+        let c = ctx.clone();
+        act_ks.connect_activate(move |_, _| {
+            let s = strings(c.app_state.borrow().lang);
+            match emergency_disable_killswitch() {
+                Ok(()) => c.show_toast(s.toast_ks_reset),
+                Err(e) => c.show_toast(&e),
+            }
+        });
+        window.add_action(&act_ks);
+    }
+    {
+        let act_quit = gio::SimpleAction::new("quit", None);
+        let c = ctx.clone();
+        act_quit.connect_activate(move |_, _| {
+            c.quit_cleanly();
+        });
+        window.add_action(&act_quit);
+    }
+    {
         let act_about = gio::SimpleAction::new("about", None);
         let win_ref = window.clone();
         act_about.connect_activate(move |_, _| {
@@ -859,12 +1023,47 @@ pub fn build_main_window(
         window.add_action(&act_about);
     }
 
-    // Cleanly disconnect OpenVPN worker when window closes
+    // Close-to-Tray vs Clean Quit
     {
-        let vpn_close = ctx.vpn.clone();
-        window.connect_close_request(move |_| {
-            vpn_close.borrow_mut().disconnect(false);
+        let c = ctx.clone();
+        window.connect_close_request(move |win| {
+            let force = *c.force_quit.borrow();
+            let wants_tray = c.app_state.borrow().close_to_tray && !c.quit_on_close_flag;
+            let host_up = c
+                .tray
+                .borrow()
+                .as_ref()
+                .map(|t| t.is_host_active())
+                .unwrap_or(false);
+
+            if !force && wants_tray && host_up {
+                win.set_visible(false);
+                c.sync_tray();
+                return glib::Propagation::Stop;
+            }
+
+            c.vpn.borrow_mut().disconnect(false);
             glib::Propagation::Proceed
+        });
+    }
+
+    // Auto-Connect on Startup (only if enabled and profile can connect without blocking on password)
+    if ctx.app_state.borrow().auto_connect_on_startup && !start_in_lab {
+        let c = ctx.clone();
+        glib::timeout_add_local_once(Duration::from_millis(380), move || {
+            if let Some(p) = c.selected_profile() {
+                if !p.requires_auth || p.has_saved_credentials {
+                    c.on_connect_button_clicked();
+                }
+            }
+        });
+    }
+
+    // Keep tray visible-state accurate if started minimized
+    if start_minimized {
+        let c = ctx.clone();
+        glib::timeout_add_local_once(Duration::from_millis(250), move || {
+            c.sync_tray();
         });
     }
 
@@ -980,10 +1179,28 @@ impl WindowContext {
         self.row_dns_guard.set_title(&pango_escape(s.row_dns_guard));
         self.row_dns_guard
             .set_subtitle(&pango_escape(s.row_dns_guard_sub));
+        self.row_kill_switch
+            .set_title(&pango_escape(s.row_kill_switch));
+        self.row_kill_switch
+            .set_subtitle(&pango_escape(s.row_kill_switch_sub));
+        self.hero_ks_pill.set_text(s.badge_kill_switch);
         self.row_auto_reconnect
             .set_title(&pango_escape(s.row_auto_reconnect));
         self.row_auto_reconnect
             .set_subtitle(&pango_escape(s.row_auto_reconnect_sub));
+
+        self.group_system.set_title(&pango_escape(s.group_system));
+        self.row_close_to_tray
+            .set_title(&pango_escape(s.row_close_to_tray));
+        self.row_close_to_tray
+            .set_subtitle(&pango_escape(s.row_close_to_tray_sub));
+        self.row_autostart.set_title(&pango_escape(s.row_autostart));
+        self.row_autostart
+            .set_subtitle(&pango_escape(s.row_autostart_sub));
+        self.row_auto_connect
+            .set_title(&pango_escape(s.row_auto_connect));
+        self.row_auto_connect
+            .set_subtitle(&pango_escape(s.row_auto_connect_sub));
 
         self.group_compat.set_title(&pango_escape(s.group_compat));
         self.row_compat_fixes
@@ -1247,7 +1464,105 @@ impl WindowContext {
         self.row_compat_fixes
             .set_subtitle(&pango_escape(&compat_summary));
 
+        let ks_armed = self.app_state.borrow().kill_switch
+            && matches!(
+                eff_state,
+                ConnectionState::Connected
+                    | ConnectionState::LowSpeed
+                    | ConnectionState::Reconnecting
+            );
+        self.hero_ks_pill.set_visible(ks_armed);
+
         self.refresh_telemetry_labels();
+        self.sync_tray();
+    }
+
+    fn sync_tray(&self) {
+        let Some(ref tray) = *self.tray.borrow() else {
+            return;
+        };
+        let st = self.app_state.borrow();
+        let s = strings(st.lang);
+        let conn_state = *self.conn_state.borrow();
+        let active_id = self.active_profile_id.borrow().clone();
+        let active_name = active_id
+            .as_ref()
+            .and_then(|id| st.profiles.iter().find(|p| &p.id == id))
+            .map(|p| p.name.clone());
+
+        let summary_line = match conn_state {
+            ConnectionState::Disconnected => s.status_disconnected.to_string(),
+            ConnectionState::Connecting => s.status_connecting.to_string(),
+            ConnectionState::Connected => s.status_connected.to_string(),
+            ConnectionState::LowSpeed => s.status_low_speed.to_string(),
+            ConnectionState::Reconnecting => s.status_reconnecting.to_string(),
+            ConnectionState::AuthFailed => s.status_auth_failed.to_string(),
+        };
+
+        let profiles = st
+            .profiles
+            .iter()
+            .map(|p| TrayProfileItem {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                is_selected: st.selected_profile_id.as_deref() == Some(&p.id),
+                is_active: active_id.as_deref() == Some(&p.id)
+                    && !matches!(
+                        conn_state,
+                        ConnectionState::Disconnected | ConnectionState::AuthFailed
+                    ),
+            })
+            .collect();
+
+        let ks_armed = st.kill_switch
+            && matches!(
+                conn_state,
+                ConnectionState::Connected
+                    | ConnectionState::LowSpeed
+                    | ConnectionState::Reconnecting
+            );
+
+        tray.update(TraySnapshot {
+            state: conn_state,
+            active_name,
+            summary_line,
+            window_visible: self.window.is_visible(),
+            rtl: st.lang.is_rtl(),
+            kill_switch_armed: ks_armed,
+            profiles,
+        });
+    }
+
+    fn handle_tray_command(&self, cmd: TrayCommand) {
+        match cmd {
+            TrayCommand::ToggleWindow => {
+                if self.window.is_visible() {
+                    self.window.set_visible(false);
+                } else {
+                    self.window.present();
+                }
+                self.sync_tray();
+            }
+            TrayCommand::ToggleConnect => {
+                self.on_connect_button_clicked();
+            }
+            TrayCommand::SelectAndConnect(profile_id) => {
+                self.app_state.borrow_mut().selected_profile_id = Some(profile_id);
+                self.app_state.borrow().save();
+                self.rebuild_sidebar();
+                self.refresh_detail();
+                self.on_connect_button_clicked();
+            }
+            TrayCommand::Quit => {
+                self.quit_cleanly();
+            }
+        }
+    }
+
+    fn quit_cleanly(&self) {
+        *self.force_quit.borrow_mut() = true;
+        self.vpn.borrow_mut().disconnect(false);
+        self.window.close();
     }
 
     fn refresh_telemetry_labels(&self) {
@@ -1426,6 +1741,7 @@ impl WindowContext {
         }
 
         let dns_guard = self.app_state.borrow().dns_guard;
+        let kill_switch = self.app_state.borrow().kill_switch;
         let auto_reconnect = self.app_state.borrow().auto_reconnect;
 
         *self.active_profile_id.borrow_mut() = Some(profile.id.clone());
@@ -1441,7 +1757,7 @@ impl WindowContext {
 
         self.vpn
             .borrow_mut()
-            .connect(profile, creds, dns_guard, auto_reconnect);
+            .connect(profile, creds, dns_guard, kill_switch, auto_reconnect);
     }
 
     fn disconnect_current(&self) {

@@ -4,7 +4,7 @@
 
 ### Fast, Native Linux OpenVPN GUI Client — Built in Rust (GTK4 + Libadwaita)
 
-**Windows-grade `.ovpn` reliability · ~1 MB native binary · Zero Electron · 6 Enchanted Themes · 60fps Particle Physics**
+**Windows-grade `.ovpn` reliability · ~1.2 MB native binary · Zero Electron · System Tray · nftables Kill Switch · 6 Enchanted Themes · 60fps Particle Physics**
 
 <p>
   <a href="https://github.com/AGlegendery/Velox-Client/releases/latest">
@@ -79,7 +79,12 @@ Inside the enchanted Adwaita Hero Card, a subtle hardware-composited **60fps Cai
 | **Internet Dropped** | Forward flow stalls with subtle rose jitter while VPN is active | Alert banner: *"Connection lost — attempting to reconnect..."* |
 | **On Disconnect** | Particles **scatter radially outward** and damp smoothly back to stationary rest | Clean teardown & DNS restoration |
 
-### 4. Enchanted Adwaita Native + 6 Live Themes + English & فارسی (RTL)
+### 4. Native System Tray, Firewall Kill Switch (`nftables`) & Autostart *(New in `v0.2.0`)*
+- **Native Linux System Tray (SNI D-Bus)**: Registers seamlessly with **Hyprland (Quickshell / Waybar)**, **KDE Plasma**, **GNOME (AppIndicator)**, **XFCE**, and **Sway** — live status icon, 1-click **Connect / Disconnect**, quick profile switcher, **Close to System Tray**, and automatic re-registration if your bar restarts.
+- **Firewall-Level Kill Switch (`nftables` + `iptables` fallback)**: Arms a dedicated `table inet velox_killswitch` rule inside OpenVPN's elevated lifecycle (zero extra sudo prompts!) blocking all non-VPN IPv4 & IPv6 traffic while preserving loopback, LAN/DHCP, and your VPN endpoint; automatically disarms on disconnect, plus emergency `velox-vpn --disable-killswitch` recovery.
+- **Launch on Login & Auto-Connect**: Standard XDG Autostart (`~/.config/autostart/velox-vpn.desktop`) starting minimized to tray, plus optional automatic 1-click connection on startup.
+
+### 5. Enchanted Adwaita Native + 6 Live Themes + English & فارسی (RTL)
 Open the **2×3 Live Appearance & Themes Gallery** to preview and switch palettes instantaneously without restarting:
 
 - **Adwaita Obsidian** *(Dark)* — Refined native Linux dark with electric blue & emerald accents
@@ -132,50 +137,70 @@ Instant **English / فارسی (RTL)** toggle in the headerbar with native Pango
 
 ## Installation
 
-### Option 1: Download Prebuilt Binary (`v0.1.0`)
+### Option 1: Prebuilt Debian / Ubuntu `.deb` Package (`v0.2.0`)
 
-Grab the latest Linux `x86_64` archive from [GitHub Releases](https://github.com/AGlegendery/Velox-Client/releases/latest):
+Download `velox-vpn_0.2.0_amd64.deb` from [GitHub Releases](https://github.com/AGlegendery/Velox-Client/releases/latest) and install with one command:
 
 ```bash
-tar -xzf velox-vpn-v0.1.0-linux-x86_64.tar.gz
-sudo install -Dm755 velox-vpn /usr/local/bin/velox-vpn
-install -Dm644 velox-vpn.desktop ~/.local/share/applications/velox-vpn.desktop
+sudo apt install ./velox-vpn_0.2.0_amd64.deb
 ```
 
-### Option 2: Build from Source (All Linux Distros)
+### Option 2: Arch Linux (`PKGBUILD` / AUR)
+
+```bash
+git clone https://github.com/AGlegendery/Velox-Client.git
+cd Velox-Client/packaging/aur
+makepkg -si
+```
+
+### Option 3: Prebuilt Universal Linux `x86_64` Tarball (`v0.2.0`)
+
+Grab `velox-vpn-v0.2.0-linux-x86_64.tar.gz` from [GitHub Releases](https://github.com/AGlegendery/Velox-Client/releases/latest):
+
+```bash
+tar -xzf velox-vpn-v0.2.0-linux-x86_64.tar.gz
+sudo install -Dm755 velox-vpn /usr/local/bin/velox-vpn
+sudo install -Dm644 velox-vpn.desktop /usr/share/applications/velox-vpn.desktop
+sudo install -Dm644 io.github.veloxvpn.policy /usr/share/polkit-1/actions/io.github.veloxvpn.policy
+```
+
+### Option 4: Flatpak Manifest
+
+```bash
+flatpak-builder --user --install --force-clean build-dir packaging/flatpak/io.github.veloxvpn.Client.yml
+```
+
+### Option 5: Build from Source (All Linux Distros)
 
 #### 1. Install Runtime & Build Dependencies
 
 - **Arch Linux / EndeavourOS / CachyOS / Manjaro**:
   ```bash
-  sudo pacman -S gtk4 libadwaita openvpn polkit libsecret rust
+  sudo pacman -S gtk4 libadwaita openvpn polkit libsecret nftables rust
   ```
 - **Fedora / Nobara**:
   ```bash
-  sudo dnf install gtk4-devel libadwaita-devel openvpn polkit libsecret rust cargo
+  sudo dnf install gtk4-devel libadwaita-devel openvpn polkit libsecret nftables rust cargo
   ```
 - **Debian / Ubuntu / Pop!_OS / Linux Mint**:
   ```bash
-  sudo apt install libgtk-4-dev libadwaita-1-dev openvpn policykit-1 libsecret-tools pkg-config build-essential
+  sudo apt install libgtk-4-dev libadwaita-1-dev openvpn policykit-1 libsecret-tools nftables pkg-config build-essential
   ```
 
-#### 2. Compile & Run
+#### 2. Compile & Install
 
 ```bash
 git clone https://github.com/AGlegendery/Velox-Client.git
 cd Velox-Client
 cargo build --release
-./target/release/velox-vpn
+./packaging/install.sh
 ```
 
-#### Interactive Simulation Lab Mode
-Want to preview all particle states (Connecting, Smooth Connected Deceleration, Low Speed Warning, Internet Drop Reconnecting, Disconnect Scatter), themes, and wrong-password flows immediately without needing a remote server or `pkexec`?
-
-```bash
-./target/release/velox-vpn --lab
-```
-
-You can also pass `--theme <id>` (e.g. `emerald-abyss`, `adwaita-pearl`, `rose-pine-moon`) or `--lang fa|en`.
+#### Useful CLI Flags
+- `velox-vpn --lab` — Interactive Simulation Lab to preview all particle states, speed warnings, themes, and auth error flows without a remote server.
+- `velox-vpn --minimized` — Start minimized in the System Tray (used by Launch on Login).
+- `velox-vpn --disable-killswitch` — Emergency cleanup of the `inet velox_killswitch` firewall table.
+- `velox-vpn --theme emerald-abyss --lang fa` — Launch directly with a specific theme or language.
 
 ---
 
@@ -183,23 +208,33 @@ You can also pass `--theme <id>` (e.g. `emerald-abyss`, `adwaita-pearl`, `rose-p
 
 ```text
 src/
-├── main.rs                  # GTK4/Libadwaita app bootstrap & CLI flags (--lab, --theme, --lang)
+├── main.rs                  # GTK4/Libadwaita bootstrap & CLI flags (--lab, --minimized, --disable-killswitch)
 ├── i18n.rs                  # Bilingual English & Persian (RTL) strings + Pango markup escaping
+├── system/
+│   └── autostart.rs         # Cross-distro XDG Autostart (~/.config/autostart/velox-vpn.desktop)
 ├── storage/
-│   ├── state.rs             # Profile metadata & persistent save_credentials_default preference
+│   ├── state.rs             # Profiles, Kill Switch, tray/autostart & stateful save_credentials_default
 │   └── credentials.rs       # Linux Secret Service (secret-tool) + 0600 machine-bound fallback vault
 ├── vpn/
 │   ├── config.rs            # .ovpn parser, external cert copier & Windows → Linux sanitizer
-│   ├── dns.rs               # Cross-distro DNS helper (resolvectl / resolvconf / resolv.conf)
+│   ├── dns.rs               # Unified --up/--down helper (resolvectl/resolvconf DNS + nftables Kill Switch)
+│   ├── killswitch.rs        # nftables inet velox_killswitch generator & emergency cleanup
 │   ├── engine.rs            # Native OpenVPN management-socket engine, AUTH_FAILED guard & health monitor
 │   └── lab.rs               # Interactive simulation driver sharing the exact same VpnEvent stream
 └── ui/
     ├── window.rs            # Enchanted Adwaita Native window, drag & drop, live logs & telemetry
+    ├── tray.rs              # Native GLib/GIO D-Bus StatusNotifierItem + Canonical DBusMenu System Tray
     ├── particles.rs         # 60fps Cairo continuous particle physics engine
     ├── themes.rs            # 6 Libadwaita 1.6+ / 1.10 CSS palettes + particle color palettes
     ├── theme_dialog.rs      # 2×3 live Cairo preview Theme Gallery dialog
     ├── auth_dialog.rs       # Smart Credential Prompt dialog with stateful checkbox
     └── import_dialog.rs     # Zero-friction .ovpn preview & compatibility report dialog
+
+packaging/
+├── aur/PKGBUILD             # Arch Linux AUR package build
+├── deb/build-deb.sh         # Debian / Ubuntu .deb package builder
+├── flatpak/                 # GNOME 47 Flatpak manifest
+└── install.sh               # Universal cross-distro installer
 ```
 
 ### Security Model

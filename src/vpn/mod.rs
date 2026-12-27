@@ -1,6 +1,7 @@
 pub mod config;
 pub mod dns;
 pub mod engine;
+pub mod killswitch;
 pub mod lab;
 
 use std::sync::mpsc::Sender;
@@ -93,6 +94,7 @@ impl VpnController {
         profile: &VpnProfile,
         creds: Option<SavedCredentials>,
         dns_guard: bool,
+        kill_switch: bool,
         auto_reconnect: bool,
     ) {
         self.disconnect(false);
@@ -101,7 +103,7 @@ impl VpnController {
                 .connect(profile.clone(), creds, auto_reconnect);
         } else {
             self.real_engine
-                .connect(profile.clone(), creds, dns_guard, auto_reconnect);
+                .connect(profile.clone(), creds, dns_guard, kill_switch, auto_reconnect);
         }
     }
 
