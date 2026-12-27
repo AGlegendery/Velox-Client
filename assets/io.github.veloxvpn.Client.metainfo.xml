@@ -20,6 +20,11 @@
   <url type="homepage">https://github.com/AGlegendery/Velox-Client</url>
   <url type="bugtracker">https://github.com/AGlegendery/Velox-Client/issues</url>
   <releases>
+    <release version="0.2.1" date="2026-12-27">
+      <description>
+        <p>Added automatic missing-OpenVPN detection, cross-distro install guidance (Arch, Debian/Ubuntu, Fedora, openSUSE, Void, Alpine, Silverblue, NixOS), and 1-click automatic OpenVPN installation with live terminal output.</p>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-27">
       <description>
         <p>Added native System Tray (StatusNotifierItem), nftables firewall Kill Switch, XDG Autostart &amp; Auto-Connect, and Arch AUR / Debian .deb / Flatpak packaging.</p>

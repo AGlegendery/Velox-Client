@@ -436,7 +436,6 @@ list.boxed-list > row {{
     background-image: linear-gradient(135deg, {hero_grad_start}, {hero_grad_end});
     border: 1px solid {border};
     box-shadow: {hero_shadow};
-    overflow: hidden;
 }}
 
 .velox-hero-frame.state-connected {{
@@ -676,6 +675,23 @@ list.boxed-list > row {{
     font-size: 12px;
     background-color: alpha({connected}, 0.15);
     color: {connected};
+}}
+
+banner.velox-deps-banner > revealer > widget {{
+    background-color: {warn_solid_bg};
+    color: {warn_fg};
+    border-bottom: 1px solid {warn_border};
+}}
+
+banner.velox-deps-banner button {{
+    background-color: alpha({warn_fg}, 0.16);
+    color: {warn_fg};
+    border: 1px solid {warn_border};
+    font-weight: 700;
+}}
+
+banner.velox-deps-banner button:hover {{
+    background-color: alpha({warn_fg}, 0.26);
 }}
 "#,
         window_bg = t.window_bg,

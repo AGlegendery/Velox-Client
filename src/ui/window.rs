@@ -18,8 +18,9 @@ use std::time::{Duration, Instant};
 use crate::i18n::{pango_escape, strings, Lang};
 use crate::storage::credentials::{CredentialStore, SavedCredentials};
 use crate::storage::state::{AppState, VpnProfile};
-use crate::system::autostart;
+use crate::system::{autostart, deps};
 use crate::ui::auth_dialog::show_auth_dialog;
+use crate::ui::deps_dialog::show_install_openvpn_dialog;
 use crate::ui::import_dialog::show_import_dialog;
 use crate::ui::particles::{ParticleCanvas, ParticleMode};
 use crate::ui::theme_dialog::show_theme_gallery;
@@ -43,6 +44,9 @@ pub struct WindowContext {
     lab_mode: Rc<RefCell<bool>>,
     force_quit: Rc<RefCell<bool>>,
     quit_on_close_flag: bool,
+    simulate_missing_openvpn: bool,
+    openvpn_available: Rc<RefCell<bool>>,
+    deps_banner: adw::Banner,
 
     // Live runtime state
     conn_state: Rc<RefCell<ConnectionState>>,
@@ -134,6 +138,7 @@ pub fn build_main_window(
     start_in_lab: bool,
     start_minimized: bool,
     quit_on_close_flag: bool,
+    simulate_missing_openvpn: bool,
     override_theme: Option<String>,
     override_lang: Option<Lang>,
 ) -> adw::ApplicationWindow {
@@ -276,6 +281,16 @@ pub fn build_main_window(
     content_header.pack_end(&lang_btn);
     content_header.pack_end(&theme_btn);
     content_toolbar.add_top_bar(&content_header);
+
+    // Proactive Banner shown whenever `openvpn` binary is not installed on the system
+    let openvpn_present = !simulate_missing_openvpn && deps::is_openvpn_installed();
+    let deps_banner = adw::Banner::builder()
+        .title(s.deps_banner_title)
+        .button_label(s.deps_banner_btn)
+        .revealed(!openvpn_present)
+        .build();
+    deps_banner.add_css_class("velox-deps-banner");
+    content_toolbar.add_top_bar(&deps_banner);
 
     // =========================================================================
     // CONTENT STACK (Empty State vs Profile Detail Canvas)
@@ -646,6 +661,9 @@ pub fn build_main_window(
         lab_mode,
         force_quit: Rc::new(RefCell::new(false)),
         quit_on_close_flag,
+        simulate_missing_openvpn,
+        openvpn_available: Rc::new(RefCell::new(openvpn_present)),
+        deps_banner,
         conn_state: Rc::new(RefCell::new(ConnectionState::Disconnected)),
         active_profile_id: Rc::new(RefCell::new(None)),
         connected_since: Rc::new(RefCell::new(None)),
@@ -727,6 +745,14 @@ pub fn build_main_window(
         });
         *ctx.tray.borrow_mut() = Some(tray);
         ctx.sync_tray();
+    }
+
+    // Proactive "Install OpenVPN" banner button
+    {
+        let c = ctx.clone();
+        ctx.deps_banner.connect_button_clicked(move |_| {
+            c.open_install_openvpn_dialog();
+        });
     }
 
     // Theme Gallery Dialog Button
@@ -1148,6 +1174,8 @@ impl WindowContext {
         self.lang_btn.set_label(lang.code());
         self.sidebar_page.set_title(s.profiles);
         self.content_page.set_title(s.app_name);
+        self.deps_banner.set_title(s.deps_banner_title);
+        self.deps_banner.set_button_label(Some(s.deps_banner_btn));
         self.drop_btn_label.set_text(s.drop_hint);
         self.empty_status.set_title(s.empty_title);
         self.empty_status.set_description(Some(s.empty_subtitle));
@@ -1533,6 +1561,21 @@ impl WindowContext {
         });
     }
 
+    fn open_install_openvpn_dialog(&self) {
+        let lang = self.app_state.borrow().lang;
+        let c_toast = self.clone();
+        let c_done = self.clone();
+        show_install_openvpn_dialog(
+            &self.window,
+            lang,
+            move |msg| c_toast.show_toast(msg),
+            move || {
+                *c_done.openvpn_available.borrow_mut() = true;
+                c_done.deps_banner.set_revealed(false);
+            },
+        );
+    }
+
     fn handle_tray_command(&self, cmd: TrayCommand) {
         match cmd {
             TrayCommand::ToggleWindow => {
@@ -1643,6 +1686,19 @@ impl WindowContext {
             self.vpn.borrow_mut().disconnect(false);
             *self.connected_since.borrow_mut() = None;
             *self.tunnel_ip.borrow_mut() = None;
+        }
+
+        // For real profiles, check if `openvpn` is installed; if missing, open 1-click installer!
+        if !profile.is_simulated {
+            let available = *self.openvpn_available.borrow()
+                || (!self.simulate_missing_openvpn && deps::is_openvpn_installed());
+            if !available {
+                self.deps_banner.set_revealed(true);
+                self.open_install_openvpn_dialog();
+                return;
+            }
+            *self.openvpn_available.borrow_mut() = true;
+            self.deps_banner.set_revealed(false);
         }
 
         if profile.requires_auth {

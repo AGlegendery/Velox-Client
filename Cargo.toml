@@ -1,6 +1,6 @@
 [package]
 name = "velox-vpn"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Lightweight, cross-distro native Linux OpenVPN GUI client in Rust (GTK4 + Libadwaita)"
 authors = ["VeloxVPN Contributors"]

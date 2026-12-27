@@ -35,6 +35,7 @@ fn main() {
     let start_in_lab = args.iter().any(|a| a == "--lab" || a == "--demo");
     let start_minimized = args.iter().any(|a| a == "--minimized");
     let quit_on_close = args.iter().any(|a| a == "--quit-on-close");
+    let simulate_missing_openvpn = args.iter().any(|a| a == "--simulate-missing-openvpn");
     let override_theme = args
         .windows(2)
         .find(|w| w[0] == "--theme")
@@ -61,6 +62,7 @@ fn main() {
             start_in_lab,
             start_minimized,
             quit_on_close,
+            simulate_missing_openvpn,
             override_theme.clone(),
             override_lang,
         );
