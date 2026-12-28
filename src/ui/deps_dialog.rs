@@ -12,16 +12,19 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::i18n::{pango_escape, strings, Lang};
-use crate::system::deps::{detect_install_plan, spawn_auto_install, InstallProgress};
+use crate::system::deps::{
+    detect_install_plan_for, spawn_auto_install, DependencyKind, InstallProgress,
+};
 
-/// Opens a clean Libadwaita dialog when `openvpn` is missing:
-/// - Explains why OpenVPN is required and shows the detected Linux distro & package manager.
+/// Opens a clean Libadwaita dialog when `openvpn` or `wireguard-tools` is missing:
+/// - Explains why the engine is required and shows the detected Linux distro & package manager.
 /// - Displays the exact manual terminal command with a 1-click Copy button.
 /// - Offers a 1-click **Install Automatically** button running the distro's package manager
 ///   via `pkexec` with live streaming installer output!
-pub fn show_install_openvpn_dialog<FInstalled, FToast>(
+pub fn show_install_dependency_dialog<FInstalled, FToast>(
     parent: &impl IsA<gtk4::Widget>,
     lang: Lang,
+    kind: DependencyKind,
     on_toast: FToast,
     on_installed: FInstalled,
 ) where
@@ -29,10 +32,27 @@ pub fn show_install_openvpn_dialog<FInstalled, FToast>(
     FInstalled: Fn() + 'static,
 {
     let s = strings(lang);
-    let plan = detect_install_plan();
+    let plan = detect_install_plan_for(kind);
+
+    let (dialog_title, missing_heading, missing_body, installing_msg, success_msg) = match kind {
+        DependencyKind::OpenVpn => (
+            s.deps_dialog_title,
+            s.deps_missing_heading,
+            s.deps_missing_body,
+            s.deps_installing,
+            s.deps_installed_toast,
+        ),
+        DependencyKind::WireGuard => (
+            s.wg_deps_dialog_title,
+            s.wg_deps_missing_heading,
+            s.wg_deps_missing_body,
+            s.wg_deps_installing,
+            s.wg_deps_installed_toast,
+        ),
+    };
 
     let dialog = adw::Dialog::builder()
-        .title(s.deps_dialog_title)
+        .title(dialog_title)
         .content_width(500)
         .build();
 
@@ -53,13 +73,13 @@ pub fn show_install_openvpn_dialog<FInstalled, FToast>(
     top_row.append(&warn_icon);
 
     let text_col = GtkBox::new(Orientation::Vertical, 4);
-    let title_lbl = Label::new(Some(s.deps_missing_heading));
+    let title_lbl = Label::new(Some(missing_heading));
     title_lbl.set_halign(Align::Start);
     title_lbl.set_xalign(0.0);
     title_lbl.set_wrap(true);
     title_lbl.add_css_class("title-3");
 
-    let desc_lbl = Label::new(Some(s.deps_missing_body));
+    let desc_lbl = Label::new(Some(missing_body));
     desc_lbl.set_halign(Align::Start);
     desc_lbl.set_xalign(0.0);
     desc_lbl.set_wrap(true);
@@ -87,7 +107,10 @@ pub fn show_install_openvpn_dialog<FInstalled, FToast>(
 
     let cmd_row = adw::ActionRow::builder()
         .title(&pango_escape(s.deps_manual_cmd))
-        .subtitle(&pango_escape(&format!("\u{2066}{}\u{2069}", plan.manual_command)))
+        .subtitle(&pango_escape(&format!(
+            "\u{2066}{}\u{2069}",
+            plan.manual_command
+        )))
         .build();
     cmd_row.add_prefix(&Image::from_icon_name("utilities-terminal-symbolic"));
 
@@ -197,8 +220,6 @@ pub fn show_install_openvpn_dialog<FInstalled, FToast>(
         let dlg = dialog.clone();
         let toast_cb = on_toast.clone();
         let done_cb = on_installed.clone();
-        let installing_msg = s.deps_installing;
-        let success_msg = s.deps_installed_toast;
 
         install_btn.connect_clicked(move |_| {
             btn_ref.set_sensitive(false);
@@ -213,7 +234,7 @@ pub fn show_install_openvpn_dialog<FInstalled, FToast>(
             l_buf.set_text("");
 
             let (tx, rx) = mpsc::channel::<InstallProgress>();
-            spawn_auto_install(plan_clone.clone(), tx);
+            spawn_auto_install(kind, plan_clone.clone(), tx);
 
             let btn_p = btn_ref.clone();
             let close_p = close_ref.clone();

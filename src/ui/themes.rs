@@ -476,6 +476,12 @@ list.boxed-list > row {{
     border-color: alpha({accent}, 0.45);
 }}
 
+.velox-status-pill.wireguard {{
+    background-color: alpha({accent}, 0.16);
+    color: {accent};
+    border-color: alpha({accent}, 0.42);
+}}
+
 .velox-status-pill.low-speed {{
     background-color: {warn_solid_bg};
     color: {warn_fg};

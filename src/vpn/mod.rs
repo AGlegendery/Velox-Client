@@ -3,11 +3,12 @@ pub mod dns;
 pub mod engine;
 pub mod killswitch;
 pub mod lab;
+pub mod wireguard;
 
 use std::sync::mpsc::Sender;
 
 use crate::storage::credentials::SavedCredentials;
-use crate::storage::state::VpnProfile;
+use crate::storage::state::{VpnProfile, VpnProtocol};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionState {
@@ -78,6 +79,7 @@ pub enum LabNetworkPreset {
 
 pub struct VpnController {
     real_engine: engine::RealOpenVpnEngine,
+    wg_engine: wireguard::RealWireGuardEngine,
     lab_engine: lab::LabVpnEngine,
 }
 
@@ -85,6 +87,7 @@ impl VpnController {
     pub fn new(tx: Sender<VpnEvent>) -> Self {
         Self {
             real_engine: engine::RealOpenVpnEngine::new(tx.clone()),
+            wg_engine: wireguard::RealWireGuardEngine::new(tx.clone()),
             lab_engine: lab::LabVpnEngine::new(tx),
         }
     }
@@ -102,19 +105,32 @@ impl VpnController {
             self.lab_engine
                 .connect(profile.clone(), creds, auto_reconnect);
         } else {
-            self.real_engine
-                .connect(profile.clone(), creds, dns_guard, kill_switch, auto_reconnect);
+            match profile.protocol {
+                VpnProtocol::OpenVpn => self.real_engine.connect(
+                    profile.clone(),
+                    creds,
+                    dns_guard,
+                    kill_switch,
+                    auto_reconnect,
+                ),
+                VpnProtocol::WireGuard => {
+                    self.wg_engine
+                        .connect(profile.clone(), dns_guard, kill_switch);
+                }
+            }
         }
     }
 
     pub fn disconnect(&mut self, emit_scatter: bool) {
         self.lab_engine.disconnect(emit_scatter);
         self.real_engine.disconnect(emit_scatter);
+        self.wg_engine.disconnect(emit_scatter);
     }
 
     pub fn disconnect_blocking(&mut self) {
         self.lab_engine.disconnect(false);
         self.real_engine.disconnect_blocking();
+        self.wg_engine.disconnect_blocking();
     }
 
     pub fn trigger_lab_preset(&mut self, preset: LabNetworkPreset) {

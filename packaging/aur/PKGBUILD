@@ -1,6 +1,6 @@
 # Maintainer: AGlegend <arashghasemabadi600@gmail.com>
 pkgname=velox-vpn
-pkgver=0.2.3
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Lightweight native Linux OpenVPN GUI client in Rust (GTK4 + Libadwaita)"
 arch=('x86_64' 'aarch64')
@@ -8,6 +8,7 @@ url="https://github.com/AGlegendery/Velox-Client"
 license=('MIT')
 depends=('gtk4' 'libadwaita' 'openvpn' 'polkit' 'libsecret')
 optdepends=(
+  'wireguard-tools: native Linux kernel WireGuard (.conf) tunnel support'
   'nftables: firewall-level VPN kill switch (recommended)'
   'iptables: legacy fallback for firewall kill switch'
 )

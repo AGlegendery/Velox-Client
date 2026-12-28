@@ -17,18 +17,19 @@ use std::time::{Duration, Instant};
 
 use crate::i18n::{pango_escape, strings, Lang};
 use crate::storage::credentials::{CredentialStore, SavedCredentials};
-use crate::storage::state::{AppState, VpnProfile};
+use crate::storage::state::{AppState, VpnProfile, VpnProtocol};
 use crate::system::{autostart, deps, updater};
+use crate::system::deps::DependencyKind;
 use crate::system::updater::{ReleaseInfo, UpdateCheckResult, CURRENT_VERSION};
 use crate::ui::auth_dialog::show_auth_dialog;
-use crate::ui::deps_dialog::show_install_openvpn_dialog;
+use crate::ui::deps_dialog::show_install_dependency_dialog;
 use crate::ui::import_dialog::show_import_dialog;
 use crate::ui::particles::{ParticleCanvas, ParticleMode};
 use crate::ui::theme_dialog::show_theme_gallery;
 use crate::ui::themes::{apply_theme, find_theme};
 use crate::ui::tray::{SystemTray, TrayCommand, TrayProfileItem, TraySnapshot};
 use crate::ui::update_dialog::show_update_dialog;
-use crate::vpn::config::{import_parsed_profile, parse_ovpn_file, parse_ovpn_str};
+use crate::vpn::config::{import_parsed_profile, parse_config_file, parse_config_str, ParsedConfig};
 use crate::vpn::killswitch::emergency_disable_killswitch;
 use crate::vpn::{ConnectionState, LabNetworkPreset, LogLevel, VpnController, VpnEvent};
 
@@ -47,7 +48,10 @@ pub struct WindowContext {
     force_quit: Rc<RefCell<bool>>,
     quit_on_close_flag: bool,
     simulate_missing_openvpn: bool,
+    simulate_missing_wireguard: bool,
     openvpn_available: Rc<RefCell<bool>>,
+    wireguard_available: Rc<RefCell<bool>>,
+    active_missing_dep: Rc<RefCell<DependencyKind>>,
     deps_banner: adw::Banner,
     update_banner: adw::Banner,
     available_update: Rc<RefCell<Option<ReleaseInfo>>>,
@@ -74,6 +78,7 @@ pub struct WindowContext {
     content_page: adw::NavigationPage,
     sidebar_list: ListBox,
     import_header_btn: Button,
+    paste_header_btn: Button,
     drop_btn_label: Label,
     lang_btn: Button,
     theme_btn: Button,
@@ -146,6 +151,7 @@ pub fn build_main_window(
     start_minimized: bool,
     quit_on_close_flag: bool,
     simulate_missing_openvpn: bool,
+    simulate_missing_wireguard: bool,
     simulate_update: bool,
     override_theme: Option<String>,
     override_lang: Option<Lang>,
@@ -212,6 +218,13 @@ pub fn build_main_window(
     import_header_btn.add_css_class("velox-import-pill");
     import_header_btn.set_tooltip_text(Some(s.import_ovpn));
     sidebar_header.pack_end(&import_header_btn);
+
+    let paste_header_btn = Button::from_icon_name("edit-paste-symbolic");
+    paste_header_btn.add_css_class("flat");
+    paste_header_btn.set_tooltip_text(Some(s.paste_tooltip));
+    paste_header_btn.update_property(&[gtk4::accessible::Property::Label("Paste Config")]);
+    sidebar_header.pack_end(&paste_header_btn);
+
     sidebar_toolbar.add_top_bar(&sidebar_header);
 
     let sidebar_body = GtkBox::new(Orientation::Vertical, 8);
@@ -291,12 +304,26 @@ pub fn build_main_window(
     content_header.pack_end(&theme_btn);
     content_toolbar.add_top_bar(&content_header);
 
-    // Proactive Banner shown whenever `openvpn` binary is not installed on the system
+    // Proactive Banner shown whenever `openvpn` or `wireguard-tools` is not installed
     let openvpn_present = !simulate_missing_openvpn && deps::is_openvpn_installed();
+    let wireguard_present = !simulate_missing_wireguard && deps::is_wireguard_installed();
+    let initial_missing_kind = if simulate_missing_wireguard || (!wireguard_present && openvpn_present) {
+        DependencyKind::WireGuard
+    } else {
+        DependencyKind::OpenVpn
+    };
     let deps_banner = adw::Banner::builder()
-        .title(s.deps_banner_title)
-        .button_label(s.deps_banner_btn)
-        .revealed(!openvpn_present)
+        .title(if initial_missing_kind == DependencyKind::WireGuard {
+            s.wg_deps_banner_title
+        } else {
+            s.deps_banner_title
+        })
+        .button_label(if initial_missing_kind == DependencyKind::WireGuard {
+            s.wg_deps_banner_btn
+        } else {
+            s.deps_banner_btn
+        })
+        .revealed(!openvpn_present || simulate_missing_wireguard)
         .build();
     deps_banner.add_css_class("velox-deps-banner");
     content_toolbar.add_top_bar(&deps_banner);
@@ -698,7 +725,10 @@ pub fn build_main_window(
         force_quit: Rc::new(RefCell::new(false)),
         quit_on_close_flag,
         simulate_missing_openvpn,
+        simulate_missing_wireguard,
         openvpn_available: Rc::new(RefCell::new(openvpn_present)),
+        wireguard_available: Rc::new(RefCell::new(wireguard_present)),
+        active_missing_dep: Rc::new(RefCell::new(initial_missing_kind)),
         deps_banner,
         update_banner,
         available_update: Rc::new(RefCell::new(None)),
@@ -718,6 +748,7 @@ pub fn build_main_window(
         content_page,
         sidebar_list,
         import_header_btn,
+        paste_header_btn,
         drop_btn_label,
         lang_btn,
         theme_btn,
@@ -788,11 +819,12 @@ pub fn build_main_window(
         ctx.sync_tray();
     }
 
-    // Proactive "Install OpenVPN" banner button
+    // Proactive "Install OpenVPN / WireGuard" banner button
     {
         let c = ctx.clone();
         ctx.deps_banner.connect_button_clicked(move |_| {
-            c.open_install_openvpn_dialog();
+            let kind = *c.active_missing_dep.borrow();
+            c.open_install_dependency_dialog(kind);
         });
     }
 
@@ -844,7 +876,7 @@ pub fn build_main_window(
         });
     }
 
-    // Import buttons
+    // Import buttons + Paste from clipboard
     for btn in [
         ctx.import_header_btn.clone(),
         drop_btn,
@@ -852,6 +884,12 @@ pub fn build_main_window(
     ] {
         let c = ctx.clone();
         btn.connect_clicked(move |_| c.open_file_chooser());
+    }
+    {
+        let c = ctx.clone();
+        ctx.paste_header_btn.connect_clicked(move |_| {
+            c.import_from_clipboard();
+        });
     }
 
     // Whole-window Drag & Drop for .ovpn files
@@ -1266,8 +1304,8 @@ impl WindowContext {
         self.lang_btn.set_label(lang.code());
         self.sidebar_page.set_title(s.profiles);
         self.content_page.set_title(s.app_name);
-        self.deps_banner.set_title(s.deps_banner_title);
-        self.deps_banner.set_button_label(Some(s.deps_banner_btn));
+        self.paste_header_btn.set_tooltip_text(Some(s.paste_tooltip));
+        self.refresh_deps_banner();
         self.update_banner.set_button_label(Some(s.update_banner_btn));
         if let Some(ref rel) = *self.available_update.borrow() {
             self.update_banner.set_title(&format!(
@@ -1402,9 +1440,13 @@ impl WindowContext {
             title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
             title.add_css_class("heading");
 
+            let proto_tag = match p.protocol {
+                VpnProtocol::WireGuard => p.protocol.short_badge(),
+                VpnProtocol::OpenVpn => p.proto.as_str(),
+            };
             let sub = Label::new(Some(&format!(
                 "\u{2066}{} · {}\u{2069}",
-                p.proto, p.original_filename
+                proto_tag, p.original_filename
             )));
             sub.set_halign(Align::Start);
             sub.set_xalign(0.0);
@@ -1468,8 +1510,15 @@ impl WindowContext {
             "\u{2066}{}:{} · {}\u{2069}",
             p.server_host, p.server_port, p.cipher
         ));
-        self.hero_proto_pill
-            .set_text(&format!("\u{2066}{} · {}\u{2069}", p.proto, p.server_port));
+        self.hero_proto_pill.remove_css_class("wireguard");
+        if p.protocol == VpnProtocol::WireGuard {
+            self.hero_proto_pill.add_css_class("wireguard");
+            self.hero_proto_pill
+                .set_text(&format!("\u{2066}WireGuard · {}\u{2069}", p.server_port));
+        } else {
+            self.hero_proto_pill
+                .set_text(&format!("\u{2066}{} · {}\u{2069}", p.proto, p.server_port));
+        }
 
         for cls in [
             "state-connected",
@@ -1574,7 +1623,11 @@ impl WindowContext {
             p.proto, p.server_port, p.cipher
         ));
 
-        if !p.requires_auth {
+        if p.protocol == VpnProtocol::WireGuard {
+            self.row_creds
+                .set_subtitle(&pango_escape(s.cred_wg_keypair));
+            self.forget_creds_btn.set_visible(false);
+        } else if !p.requires_auth {
             self.row_creds.set_subtitle(&pango_escape(s.cred_cert_only));
             self.forget_creds_btn.set_visible(false);
         } else if p.has_saved_credentials {
@@ -1591,12 +1644,17 @@ impl WindowContext {
         }
 
         let compat_summary = if p.compat_notes.is_empty() {
-            "Native OpenVPN 2.6/2.7 ready".to_string()
+            match p.protocol {
+                VpnProtocol::WireGuard => "Kernel WireGuard tunnel · DNS Guard ready".to_string(),
+                VpnProtocol::OpenVpn => "Native OpenVPN 2.6/2.7 ready".to_string(),
+            }
         } else {
             p.compat_notes.join("  ·  ")
         };
         self.row_compat_fixes
             .set_subtitle(&pango_escape(&compat_summary));
+
+        self.refresh_deps_banner();
 
         let ks_armed = self.app_state.borrow().kill_switch
             && matches!(
@@ -1667,17 +1725,61 @@ impl WindowContext {
         });
     }
 
-    fn open_install_openvpn_dialog(&self) {
+    fn refresh_deps_banner(&self) {
+        let s = strings(self.app_state.borrow().lang);
+        let selected_proto = self
+            .selected_profile()
+            .map(|p| p.protocol)
+            .unwrap_or(VpnProtocol::OpenVpn);
+
+        let ovpn_ok = *self.openvpn_available.borrow();
+        let wg_ok = *self.wireguard_available.borrow();
+
+        let missing = if self.simulate_missing_wireguard && !wg_ok {
+            Some(DependencyKind::WireGuard)
+        } else if self.simulate_missing_openvpn && !ovpn_ok {
+            Some(DependencyKind::OpenVpn)
+        } else {
+            match selected_proto {
+                VpnProtocol::WireGuard if !wg_ok => Some(DependencyKind::WireGuard),
+                VpnProtocol::OpenVpn if !ovpn_ok => Some(DependencyKind::OpenVpn),
+                _ => None,
+            }
+        };
+
+        if let Some(kind) = missing {
+            *self.active_missing_dep.borrow_mut() = kind;
+            match kind {
+                DependencyKind::OpenVpn => {
+                    self.deps_banner.set_title(s.deps_banner_title);
+                    self.deps_banner.set_button_label(Some(s.deps_banner_btn));
+                }
+                DependencyKind::WireGuard => {
+                    self.deps_banner.set_title(s.wg_deps_banner_title);
+                    self.deps_banner.set_button_label(Some(s.wg_deps_banner_btn));
+                }
+            }
+            self.deps_banner.set_revealed(true);
+        } else {
+            self.deps_banner.set_revealed(false);
+        }
+    }
+
+    fn open_install_dependency_dialog(&self, kind: DependencyKind) {
         let lang = self.app_state.borrow().lang;
         let c_toast = self.clone();
         let c_done = self.clone();
-        show_install_openvpn_dialog(
+        show_install_dependency_dialog(
             &self.window,
             lang,
+            kind,
             move |msg| c_toast.show_toast(msg),
             move || {
-                *c_done.openvpn_available.borrow_mut() = true;
-                c_done.deps_banner.set_revealed(false);
+                match kind {
+                    DependencyKind::OpenVpn => *c_done.openvpn_available.borrow_mut() = true,
+                    DependencyKind::WireGuard => *c_done.wireguard_available.borrow_mut() = true,
+                }
+                c_done.refresh_deps_banner();
             },
         );
     }
@@ -1794,17 +1896,33 @@ impl WindowContext {
             *self.tunnel_ip.borrow_mut() = None;
         }
 
-        // For real profiles, check if `openvpn` is installed; if missing, open 1-click installer!
+        // For real profiles, verify the matching engine (`openvpn` or `wireguard-tools`) is installed!
         if !profile.is_simulated {
-            let available = *self.openvpn_available.borrow()
-                || (!self.simulate_missing_openvpn && deps::is_openvpn_installed());
+            let (kind, available) = match profile.protocol {
+                VpnProtocol::OpenVpn => {
+                    let ok = *self.openvpn_available.borrow()
+                        || (!self.simulate_missing_openvpn && deps::is_openvpn_installed());
+                    if ok {
+                        *self.openvpn_available.borrow_mut() = true;
+                    }
+                    (DependencyKind::OpenVpn, ok)
+                }
+                VpnProtocol::WireGuard => {
+                    let ok = *self.wireguard_available.borrow()
+                        || (!self.simulate_missing_wireguard && deps::is_wireguard_installed());
+                    if ok {
+                        *self.wireguard_available.borrow_mut() = true;
+                    }
+                    (DependencyKind::WireGuard, ok)
+                }
+            };
             if !available {
-                self.deps_banner.set_revealed(true);
-                self.open_install_openvpn_dialog();
+                *self.active_missing_dep.borrow_mut() = kind;
+                self.refresh_deps_banner();
+                self.open_install_dependency_dialog(kind);
                 return;
             }
-            *self.openvpn_available.borrow_mut() = true;
-            self.deps_banner.set_revealed(false);
+            self.refresh_deps_banner();
         }
 
         if profile.requires_auth {
@@ -2228,10 +2346,12 @@ impl WindowContext {
 
     fn open_file_chooser(&self) {
         let filter = gtk4::FileFilter::new();
-        filter.set_name(Some("OpenVPN Config (*.ovpn, *.conf)"));
+        filter.set_name(Some("VPN Config (*.ovpn, *.conf)"));
         filter.add_pattern("*.ovpn");
         filter.add_pattern("*.OVPN");
         filter.add_pattern("*.conf");
+        filter.add_pattern("*.CONF");
+        filter.add_pattern("*.wg");
 
         let filters = gio::ListStore::new::<gtk4::FileFilter>();
         filters.append(&filter);
@@ -2252,35 +2372,64 @@ impl WindowContext {
         });
     }
 
-    fn handle_ovpn_path(&self, path: PathBuf) {
-        match parse_ovpn_file(&path) {
-            Ok(parsed) => {
-                let c = self.clone();
-                let lang = self.app_state.borrow().lang;
-                show_import_dialog(&self.window, lang, parsed, move |parsed_cfg, name, connect_now| {
-                    match import_parsed_profile(&parsed_cfg, Some(name)) {
-                        Ok(new_prof) => {
-                            let new_id = new_prof.id.clone();
-                            {
-                                let mut st = c.app_state.borrow_mut();
-                                st.profiles.insert(0, new_prof);
-                                st.selected_profile_id = Some(new_id);
-                                st.save();
-                            }
-                            let s = strings(c.app_state.borrow().lang);
-                            c.show_toast(s.toast_imported);
-                            c.rebuild_sidebar();
-                            c.refresh_detail();
-                            if connect_now {
-                                c.on_connect_button_clicked();
-                            }
-                        }
+    fn import_from_clipboard(&self) {
+        let Some(display) = gdk::Display::default() else {
+            return;
+        };
+        let c = self.clone();
+        display.clipboard().read_text_async(
+            gio::Cancellable::NONE,
+            move |res| match res {
+                Ok(Some(text)) if !text.trim().is_empty() => {
+                    let fname = if crate::vpn::config::is_wireguard_text(&text) {
+                        "wireguard-pasted.conf"
+                    } else {
+                        "openvpn-pasted.ovpn"
+                    };
+                    match parse_config_str(fname, &text, None) {
+                        Ok(parsed) => c.present_parsed_import(parsed),
                         Err(e) => c.show_toast(&e),
                     }
-                });
-            }
+                }
+                _ => {
+                    let s = strings(c.app_state.borrow().lang);
+                    c.show_toast(s.paste_empty_toast);
+                }
+            },
+        );
+    }
+
+    fn handle_ovpn_path(&self, path: PathBuf) {
+        match parse_config_file(&path) {
+            Ok(parsed) => self.present_parsed_import(parsed),
             Err(e) => self.show_toast(&e),
         }
+    }
+
+    fn present_parsed_import(&self, parsed: ParsedConfig) {
+        let c = self.clone();
+        let lang = self.app_state.borrow().lang;
+        show_import_dialog(&self.window, lang, parsed, move |parsed_cfg, name, connect_now| {
+            match import_parsed_profile(&parsed_cfg, Some(name)) {
+                Ok(new_prof) => {
+                    let new_id = new_prof.id.clone();
+                    {
+                        let mut st = c.app_state.borrow_mut();
+                        st.profiles.insert(0, new_prof);
+                        st.selected_profile_id = Some(new_id);
+                        st.save();
+                    }
+                    let s = strings(c.app_state.borrow().lang);
+                    c.show_toast(s.toast_imported);
+                    c.rebuild_sidebar();
+                    c.refresh_detail();
+                    if connect_now {
+                        c.on_connect_button_clicked();
+                    }
+                }
+                Err(e) => c.show_toast(&e),
+            }
+        });
     }
 
     fn present_available_update(&self, info: ReleaseInfo, open_dialog_now: bool) {
@@ -2356,17 +2505,18 @@ impl WindowContext {
     }
 
     fn open_sample_import_preview(&self) {
-        let sample_ovpn = "\
-client\n\
-dev tun\n\
-proto tcp\n\
-remote jp-tyo02.velox-edge.net 443\n\
-cipher AES-256-CBC\n\
-comp-lzo\n\
-block-outside-dns\n\
-register-dns\n\
-auth-user-pass\n";
-        if let Ok(parsed) = parse_ovpn_str("jp-tokyo-windows-export.ovpn", sample_ovpn, None) {
+        let sample_wg = "\
+[Interface]\n\
+PrivateKey = YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE=\n\
+Address = 10.2.0.2/32\n\
+DNS = 10.2.0.1, 1.1.1.1\n\
+\n\
+[Peer]\n\
+PublicKey = YmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmI=\n\
+PresharedKey = Y2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2M=\n\
+AllowedIPs = 0.0.0.0/0, ::/0\n\
+Endpoint = jp-tyo02.velox-wg.net:51820\n";
+        if let Ok(parsed) = parse_config_str("jp-tokyo-wireguard.conf", sample_wg, None) {
             let c = self.clone();
             let lang = self.app_state.borrow().lang;
             show_import_dialog(&self.window, lang, parsed, move |parsed_cfg, name, connect_now| {

@@ -2,9 +2,9 @@
 
 # VeloxVPN
 
-### Fast, Native Linux OpenVPN GUI Client — Built in Rust (GTK4 + Libadwaita)
+### Fast, Native Linux OpenVPN & WireGuard GUI Client — Built in Rust (GTK4 + Libadwaita)
 
-**Windows-grade `.ovpn` reliability · ~1.2 MB native binary · Zero Electron · System Tray · nftables Kill Switch · 6 Enchanted Themes · 60fps Particle Physics**
+**OpenVPN (`.ovpn`) & WireGuard (`.conf`) · ~1.3 MB native binary · Zero Electron · System Tray · nftables Kill Switch · Auto-Updater · 6 Enchanted Themes · 60fps Particle Physics**
 
 <p>
   <a href="https://github.com/AGlegendery/Velox-Client/releases/latest">
@@ -85,6 +85,7 @@ Inside the enchanted Adwaita Hero Card, a subtle hardware-composited **60fps Cai
 - **Launch on Login & Auto-Connect**: Standard XDG Autostart (`~/.config/autostart/velox-vpn.desktop`) starting minimized to tray, plus optional automatic 1-click connection on startup.
 - **Automatic Missing-OpenVPN Detection & 1-Click Installer**: If `openvpn` isn't installed yet on your Linux system, VeloxVPN detects your distro & package manager (`pacman`, `apt`, `dnf`, `zypper`, `xbps-install`, `apk`, `rpm-ostree`, NixOS), shows a clear top warning banner with a copyable terminal command, and lets you install OpenVPN automatically in one click with live terminal progress.
 - **Built-in SHA-256 Verified Auto-Updater**: Checks GitHub Releases silently on startup (toggleable in Settings + manual *Check Now* button), shows a native emerald Update Banner & Software Update dialog with release notes, verifies downloads cryptographically against `SHA256SUMS.txt`, atomically updates `.deb` / system / local binaries, and relaunches in one click.
+- **Native Kernel WireGuard (`.conf`) Support**: Drag & drop `.conf` files or **paste WireGuard/OpenVPN configs directly from clipboard**! Runs via a single `pkexec` kernel session with real-time `wg show` telemetry, managed DNS Guard (never crashes on missing `resolvconf`!), `nftables` Kill Switch, strict `0600` private-key storage, and 1-click `wireguard-tools` auto-installer if missing.
 - **Single-Instance & Automatic Desktop Entry**: Enforces strict single-instance execution via D-Bus (`io.github.veloxvpn.Client`) so re-launching brings your running or tray-minimized window right to front without conflicting tunnels; on first run, automatically installs `~/.local/share/applications/velox-vpn.desktop` and its vector app icon with zero sudo required.
 
 ### 5. Enchanted Adwaita Native + 6 Live Themes + English & فارسی (RTL)
@@ -140,12 +141,12 @@ Instant **English / فارسی (RTL)** toggle in the headerbar with native Pango
 
 ## Installation
 
-### Option 1: Prebuilt Debian / Ubuntu `.deb` Package (`v0.2.3`)
+### Option 1: Prebuilt Debian / Ubuntu `.deb` Package (`v0.3.0`)
 
-Download `velox-vpn_0.2.3_amd64.deb` from [GitHub Releases](https://github.com/AGlegendery/Velox-Client/releases/latest) and install with one command:
+Download `velox-vpn_0.3.0_amd64.deb` from [GitHub Releases](https://github.com/AGlegendery/Velox-Client/releases/latest) and install with one command:
 
 ```bash
-sudo apt install ./velox-vpn_0.2.3_amd64.deb
+sudo apt install ./velox-vpn_0.3.0_amd64.deb
 ```
 
 ### Option 2: Arch Linux (`PKGBUILD` / AUR)
@@ -156,12 +157,12 @@ cd Velox-Client/packaging/aur
 makepkg -si
 ```
 
-### Option 3: Prebuilt Universal Linux `x86_64` Tarball (`v0.2.3`)
+### Option 3: Prebuilt Universal Linux `x86_64` Tarball (`v0.3.0`)
 
-Grab `velox-vpn-v0.2.3-linux-x86_64.tar.gz` from [GitHub Releases](https://github.com/AGlegendery/Velox-Client/releases/latest):
+Grab `velox-vpn-v0.3.0-linux-x86_64.tar.gz` from [GitHub Releases](https://github.com/AGlegendery/Velox-Client/releases/latest):
 
 ```bash
-tar -xzf velox-vpn-v0.2.3-linux-x86_64.tar.gz
+tar -xzf velox-vpn-v0.3.0-linux-x86_64.tar.gz
 sudo install -Dm755 velox-vpn /usr/local/bin/velox-vpn
 sudo install -Dm644 velox-vpn.desktop /usr/share/applications/velox-vpn.desktop
 sudo install -Dm644 io.github.veloxvpn.policy /usr/share/polkit-1/actions/io.github.veloxvpn.policy
@@ -226,6 +227,7 @@ src/
 │   ├── dns.rs               # Unified --up/--down helper (resolvectl/resolvconf DNS + nftables Kill Switch)
 │   ├── killswitch.rs        # nftables inet velox_killswitch generator & emergency cleanup
 │   ├── engine.rs            # Native OpenVPN management-socket engine, AUTH_FAILED guard & health monitor
+│   ├── wireguard.rs         # Native Linux kernel WireGuard engine (wg-quick + managed DNS/Kill Switch)
 │   └── lab.rs               # Interactive simulation driver sharing the exact same VpnEvent stream
 └── ui/
     ├── window.rs            # Enchanted Adwaita Native window, drag & drop, live logs & telemetry

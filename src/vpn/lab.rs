@@ -5,7 +5,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::storage::credentials::SavedCredentials;
-use crate::storage::state::VpnProfile;
+use crate::storage::state::{VpnProfile, VpnProtocol};
 use crate::vpn::{ConnectionState, LabNetworkPreset, LogLevel, VpnEvent};
 
 const MODE_NORMAL: u8 = 0;
@@ -65,55 +65,81 @@ impl LabVpnEngine {
                 ),
             });
 
-            if sleep_check(&stop, 500) {
-                return;
-            }
-            let _ = tx.send(VpnEvent::Log {
-                level: LogLevel::Tls,
-                message: format!("[Lab] TLS 1.3 handshake verified · {}", profile.cipher),
-            });
+            let is_wg = profile.protocol == VpnProtocol::WireGuard;
+            if is_wg {
+                if sleep_check(&stop, 180) {
+                    return;
+                }
+                let _ = tx.send(VpnEvent::Log {
+                    level: LogLevel::Tls,
+                    message: format!(
+                        "[Lab] Kernel WireGuard Noise_IK handshake · {}",
+                        profile.cipher
+                    ),
+                });
+                if sleep_check(&stop, 160) {
+                    return;
+                }
+                let _ = tx.send(VpnEvent::Log {
+                    level: LogLevel::Route,
+                    message: "[Lab] Created velox0 · Managed DNS Guard & policy routing active"
+                        .into(),
+                });
+            } else {
+                if sleep_check(&stop, 500) {
+                    return;
+                }
+                let _ = tx.send(VpnEvent::Log {
+                    level: LogLevel::Tls,
+                    message: format!("[Lab] TLS 1.3 handshake verified · {}", profile.cipher),
+                });
 
-            if sleep_check(&stop, 500) {
-                return;
-            }
+                if sleep_check(&stop, 500) {
+                    return;
+                }
 
-            if profile.requires_auth {
-                if let Some(ref c) = creds {
-                    let _ = tx.send(VpnEvent::Log {
-                        level: LogLevel::Auth,
-                        message: format!("[Lab] Authenticating user \"{}\"...", c.username),
-                    });
-                    if sleep_check(&stop, 450) {
-                        return;
-                    }
-                    let pwd = c.password.trim();
-                    if pwd.eq_ignore_ascii_case("wrong") || pwd == "1234" || pwd.is_empty() {
+                if profile.requires_auth {
+                    if let Some(ref c) = creds {
                         let _ = tx.send(VpnEvent::Log {
-                            level: LogLevel::Error,
-                            message: "[Lab] AUTH_FAILED: Server rejected credentials (NOT saved; loop aborted).".into(),
+                            level: LogLevel::Auth,
+                            message: format!("[Lab] Authenticating user \"{}\"...", c.username),
                         });
-                        let _ = tx.send(VpnEvent::AuthFailed {
-                            profile_id: pid,
-                            reason: "AUTH_FAILED".into(),
-                        });
-                        return;
+                        if sleep_check(&stop, 450) {
+                            return;
+                        }
+                        let pwd = c.password.trim();
+                        if pwd.eq_ignore_ascii_case("wrong") || pwd == "1234" || pwd.is_empty() {
+                            let _ = tx.send(VpnEvent::Log {
+                                level: LogLevel::Error,
+                                message: "[Lab] AUTH_FAILED: Server rejected credentials (NOT saved; loop aborted).".into(),
+                            });
+                            let _ = tx.send(VpnEvent::AuthFailed {
+                                profile_id: pid,
+                                reason: "AUTH_FAILED".into(),
+                            });
+                            return;
+                        }
                     }
+                }
+
+                let _ = tx.send(VpnEvent::AuthSucceeded {
+                    profile_id: pid.clone(),
+                });
+                let _ = tx.send(VpnEvent::Log {
+                    level: LogLevel::Route,
+                    message: "[Lab] Opened tun0 · Pushed routes & DNS guard active".into(),
+                });
+
+                if sleep_check(&stop, 350) {
+                    return;
                 }
             }
 
-            let _ = tx.send(VpnEvent::AuthSucceeded {
-                profile_id: pid.clone(),
-            });
-            let _ = tx.send(VpnEvent::Log {
-                level: LogLevel::Route,
-                message: "[Lab] Opened tun0 · Pushed routes & DNS guard active".into(),
-            });
-
-            if sleep_check(&stop, 350) {
-                return;
-            }
-
-            let ip = format!("10.8.0.{}", 14 + (rand::random::<u8>() % 200));
+            let ip = if is_wg {
+                format!("10.2.0.{}", 2 + (rand::random::<u8>() % 200))
+            } else {
+                format!("10.8.0.{}", 14 + (rand::random::<u8>() % 200))
+            };
             let _ = tx.send(VpnEvent::StateChanged {
                 profile_id: pid.clone(),
                 state: ConnectionState::Connected,

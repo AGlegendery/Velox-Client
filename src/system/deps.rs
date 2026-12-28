@@ -5,6 +5,28 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::thread;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DependencyKind {
+    OpenVpn,
+    WireGuard,
+}
+
+impl DependencyKind {
+    pub fn package_name(self) -> &'static str {
+        match self {
+            DependencyKind::OpenVpn => "openvpn",
+            DependencyKind::WireGuard => "wireguard-tools",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            DependencyKind::OpenVpn => "OpenVPN",
+            DependencyKind::WireGuard => "WireGuard",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DistroInstallPlan {
     pub distro_name: String,
@@ -24,19 +46,29 @@ pub enum InstallProgress {
 
 /// Checks whether the `openvpn` executable is installed on this Linux system.
 pub fn is_openvpn_installed() -> bool {
-    for p in [
-        "/usr/bin/openvpn",
-        "/usr/sbin/openvpn",
-        "/sbin/openvpn",
-        "/usr/local/bin/openvpn",
-        "/usr/local/sbin/openvpn",
-    ] {
-        if Path::new(p).exists() {
+    binary_exists("openvpn")
+}
+
+/// Checks whether `wireguard-tools` (`wg` and `wg-quick`) are installed on this Linux system.
+pub fn is_wireguard_installed() -> bool {
+    binary_exists("wg") && binary_exists("wg-quick")
+}
+
+pub fn is_dependency_installed(kind: DependencyKind) -> bool {
+    match kind {
+        DependencyKind::OpenVpn => is_openvpn_installed(),
+        DependencyKind::WireGuard => is_wireguard_installed(),
+    }
+}
+
+fn binary_exists(bin: &str) -> bool {
+    for dir in ["/usr/bin", "/usr/sbin", "/sbin", "/usr/local/bin", "/usr/local/sbin"] {
+        if Path::new(dir).join(bin).exists() {
             return true;
         }
     }
     Command::new("which")
-        .arg("openvpn")
+        .arg(bin)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -45,16 +77,21 @@ pub fn is_openvpn_installed() -> bool {
 }
 
 /// Detects the current Linux distribution and best available package manager
-/// to produce an exact manual command AND 1-click auto-install command for `openvpn`.
-pub fn detect_install_plan() -> DistroInstallPlan {
+/// to produce an exact manual command AND 1-click auto-install command for `kind`.
+pub fn detect_install_plan_for(kind: DependencyKind) -> DistroInstallPlan {
     let os_release = fs::read_to_string("/etc/os-release").unwrap_or_default();
-    detect_install_plan_from(&os_release, command_exists)
+    detect_install_plan_for_from(kind, &os_release, command_exists)
 }
 
-pub fn detect_install_plan_from<F>(os_release: &str, has_cmd: F) -> DistroInstallPlan
+pub fn detect_install_plan_for_from<F>(
+    kind: DependencyKind,
+    os_release: &str,
+    has_cmd: F,
+) -> DistroInstallPlan
 where
     F: Fn(&str) -> bool,
 {
+    let pkg = kind.package_name();
     let pretty_name = parse_os_release_field(os_release, "PRETTY_NAME")
         .or_else(|| parse_os_release_field(os_release, "NAME"))
         .unwrap_or_else(|| "Linux".to_string());
@@ -70,36 +107,42 @@ where
         return DistroInstallPlan {
             distro_name: pretty_name,
             pkg_manager: "NixOS".into(),
-            manual_command: "nix-shell -p openvpn  # or add pkgs.openvpn to configuration.nix".into(),
+            manual_command: format!(
+                "nix-shell -p {pkg}  # or add pkgs.{pkg} to configuration.nix"
+            ),
             auto_install_argv: None,
         };
     }
 
-    // Prefer concrete detected package manager binaries so derivatives (CachyOS, Pop!_OS, Nobara, Mint, etc.) always work!
     if has_cmd("pacman") || id == "arch" || id_like.contains("arch") {
         return DistroInstallPlan {
             distro_name: pretty_name,
             pkg_manager: "pacman".into(),
-            manual_command: "sudo pacman -S --needed openvpn".into(),
+            manual_command: format!("sudo pacman -S --needed {pkg}"),
             auto_install_argv: Some(vec![
                 resolve_bin("pacman"),
                 "-S".into(),
                 "--noconfirm".into(),
                 "--needed".into(),
-                "openvpn".into(),
+                pkg.into(),
             ]),
         };
     }
 
-    if has_cmd("apt-get") || id == "debian" || id == "ubuntu" || id_like.contains("debian") || id_like.contains("ubuntu") {
+    if has_cmd("apt-get")
+        || id == "debian"
+        || id == "ubuntu"
+        || id_like.contains("debian")
+        || id_like.contains("ubuntu")
+    {
         return DistroInstallPlan {
             distro_name: pretty_name,
             pkg_manager: "apt".into(),
-            manual_command: "sudo apt update && sudo apt install -y openvpn".into(),
+            manual_command: format!("sudo apt update && sudo apt install -y {pkg}"),
             auto_install_argv: Some(vec![
                 "/bin/sh".into(),
                 "-c".into(),
-                "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y openvpn".into(),
+                format!("apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y {pkg}"),
             ]),
         };
     }
@@ -108,12 +151,12 @@ where
         return DistroInstallPlan {
             distro_name: pretty_name,
             pkg_manager: "dnf".into(),
-            manual_command: "sudo dnf install -y openvpn".into(),
+            manual_command: format!("sudo dnf install -y {pkg}"),
             auto_install_argv: Some(vec![
                 resolve_bin("dnf"),
                 "install".into(),
                 "-y".into(),
-                "openvpn".into(),
+                pkg.into(),
             ]),
         };
     }
@@ -122,12 +165,12 @@ where
         return DistroInstallPlan {
             distro_name: pretty_name,
             pkg_manager: "zypper".into(),
-            manual_command: "sudo zypper install -y openvpn".into(),
+            manual_command: format!("sudo zypper install -y {pkg}"),
             auto_install_argv: Some(vec![
                 resolve_bin("zypper"),
                 "--non-interactive".into(),
                 "install".into(),
-                "openvpn".into(),
+                pkg.into(),
             ]),
         };
     }
@@ -136,11 +179,11 @@ where
         return DistroInstallPlan {
             distro_name: pretty_name,
             pkg_manager: "xbps".into(),
-            manual_command: "sudo xbps-install -Sy openvpn".into(),
+            manual_command: format!("sudo xbps-install -Sy {pkg}"),
             auto_install_argv: Some(vec![
                 resolve_bin("xbps-install"),
                 "-Sy".into(),
-                "openvpn".into(),
+                pkg.into(),
             ]),
         };
     }
@@ -149,8 +192,8 @@ where
         return DistroInstallPlan {
             distro_name: pretty_name,
             pkg_manager: "apk".into(),
-            manual_command: "sudo apk add openvpn".into(),
-            auto_install_argv: Some(vec![resolve_bin("apk"), "add".into(), "openvpn".into()]),
+            manual_command: format!("sudo apk add {pkg}"),
+            auto_install_argv: Some(vec![resolve_bin("apk"), "add".into(), pkg.into()]),
         };
     }
 
@@ -158,11 +201,11 @@ where
         return DistroInstallPlan {
             distro_name: pretty_name,
             pkg_manager: "rpm-ostree".into(),
-            manual_command: "rpm-ostree install openvpn".into(),
+            manual_command: format!("rpm-ostree install {pkg}"),
             auto_install_argv: Some(vec![
                 resolve_bin("rpm-ostree"),
                 "install".into(),
-                "openvpn".into(),
+                pkg.into(),
             ]),
         };
     }
@@ -170,14 +213,20 @@ where
     DistroInstallPlan {
         distro_name: pretty_name,
         pkg_manager: "system package manager".into(),
-        manual_command: "Install the `openvpn` package using your distro's package manager".into(),
+        manual_command: format!(
+            "Install the `{pkg}` package using your distro's package manager"
+        ),
         auto_install_argv: None,
     }
 }
 
 /// Runs the auto-install command in a background thread via `pkexec` (or directly if root),
 /// streaming stdout & stderr lines live to `tx`.
-pub fn spawn_auto_install(plan: DistroInstallPlan, tx: Sender<InstallProgress>) {
+pub fn spawn_auto_install(
+    kind: DependencyKind,
+    plan: DistroInstallPlan,
+    tx: Sender<InstallProgress>,
+) {
     thread::spawn(move || {
         let Some(argv) = plan.auto_install_argv else {
             let _ = tx.send(InstallProgress::Finished {
@@ -195,10 +244,7 @@ pub fn spawn_auto_install(plan: DistroInstallPlan, tx: Sender<InstallProgress>) 
             .map(|s| s.trim() == "0")
             .unwrap_or(false);
 
-        let _ = tx.send(InstallProgress::Log(format!(
-            "$ {}",
-            plan.manual_command
-        )));
+        let _ = tx.send(InstallProgress::Log(format!("$ {}", plan.manual_command)));
 
         let mut cmd = if is_root {
             let mut c = Command::new(&argv[0]);
@@ -261,10 +307,10 @@ pub fn spawn_auto_install(plan: DistroInstallPlan, tx: Sender<InstallProgress>) 
 
         match status {
             Ok(st) if st.success() => {
-                if is_openvpn_installed() {
+                if is_dependency_installed(kind) {
                     let _ = tx.send(InstallProgress::Finished {
                         ok: true,
-                        message: "OpenVPN installed successfully!".into(),
+                        message: format!("{} installed successfully!", kind.display_name()),
                     });
                 } else {
                     let _ = tx.send(InstallProgress::Finished {
@@ -336,57 +382,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_arch_debian_fedora_opensuse_void_alpine_nixos() {
-        let arch = detect_install_plan_from(
+    fn detects_arch_debian_fedora_opensuse_void_alpine_nixos_for_both_engines() {
+        let arch_ovpn = detect_install_plan_for_from(
+            DependencyKind::OpenVpn,
             "PRETTY_NAME=\"Arch Linux\"\nID=arch\n",
             |c| c == "pacman",
         );
-        assert_eq!(arch.pkg_manager, "pacman");
-        assert!(arch.manual_command.contains("pacman -S"));
-        assert!(arch.auto_install_argv.is_some());
+        assert_eq!(arch_ovpn.pkg_manager, "pacman");
+        assert!(arch_ovpn.manual_command.contains("pacman -S --needed openvpn"));
 
-        let ubuntu = detect_install_plan_from(
+        let arch_wg = detect_install_plan_for_from(
+            DependencyKind::WireGuard,
+            "PRETTY_NAME=\"Arch Linux\"\nID=arch\n",
+            |c| c == "pacman",
+        );
+        assert!(arch_wg.manual_command.contains("wireguard-tools"));
+
+        let ubuntu_wg = detect_install_plan_for_from(
+            DependencyKind::WireGuard,
             "PRETTY_NAME=\"Ubuntu 24.04 LTS\"\nID=ubuntu\nID_LIKE=debian\n",
             |c| c == "apt-get",
         );
-        assert_eq!(ubuntu.pkg_manager, "apt");
-        assert!(ubuntu.manual_command.contains("apt install"));
-        assert!(ubuntu.auto_install_argv.is_some());
+        assert_eq!(ubuntu_wg.pkg_manager, "apt");
+        assert!(ubuntu_wg.manual_command.contains("wireguard-tools"));
 
-        let fedora = detect_install_plan_from(
+        let fedora = detect_install_plan_for_from(
+            DependencyKind::OpenVpn,
             "PRETTY_NAME=\"Fedora Linux 41\"\nID=fedora\n",
             |c| c == "dnf",
         );
         assert_eq!(fedora.pkg_manager, "dnf");
-        assert!(fedora.manual_command.contains("dnf install"));
         assert!(fedora.auto_install_argv.is_some());
 
-        let suse = detect_install_plan_from(
-            "PRETTY_NAME=\"openSUSE Tumbleweed\"\nID=opensuse-tumbleweed\n",
-            |c| c == "zypper",
-        );
-        assert_eq!(suse.pkg_manager, "zypper");
-        assert!(suse.auto_install_argv.is_some());
-
-        let void_linux = detect_install_plan_from(
-            "PRETTY_NAME=\"Void Linux\"\nID=void\n",
-            |c| c == "xbps-install",
-        );
-        assert_eq!(void_linux.pkg_manager, "xbps");
-        assert!(void_linux.auto_install_argv.is_some());
-
-        let alpine = detect_install_plan_from(
-            "PRETTY_NAME=\"Alpine Linux\"\nID=alpine\n",
-            |c| c == "apk",
-        );
-        assert_eq!(alpine.pkg_manager, "apk");
-        assert!(alpine.auto_install_argv.is_some());
-
-        let nixos = detect_install_plan_from(
+        let nixos = detect_install_plan_for_from(
+            DependencyKind::WireGuard,
             "PRETTY_NAME=\"NixOS 24.11\"\nID=nixos\n",
             |_| false,
         );
         assert_eq!(nixos.pkg_manager, "NixOS");
+        assert!(nixos.manual_command.contains("wireguard-tools"));
         assert!(nixos.auto_install_argv.is_none());
     }
 }

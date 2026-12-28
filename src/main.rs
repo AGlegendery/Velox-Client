@@ -51,6 +51,7 @@ fn main() {
     let start_minimized = args.iter().any(|a| a == "--minimized");
     let quit_on_close = args.iter().any(|a| a == "--quit-on-close");
     let simulate_missing_openvpn = args.iter().any(|a| a == "--simulate-missing-openvpn");
+    let simulate_missing_wireguard = args.iter().any(|a| a == "--simulate-missing-wireguard");
     let simulate_update = args.iter().any(|a| a == "--simulate-update");
     let allow_multiple = args.iter().any(|a| a == "--allow-multiple");
     let no_desktop_entry = args.iter().any(|a| a == "--no-desktop-entry");
@@ -115,6 +116,7 @@ fn main() {
             start_minimized,
             quit_on_close,
             simulate_missing_openvpn,
+            simulate_missing_wireguard,
             simulate_update,
             override_theme.clone(),
             override_lang,

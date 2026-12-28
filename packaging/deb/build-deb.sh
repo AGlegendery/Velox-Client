@@ -4,7 +4,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-VERSION="${1:-0.2.3}"
+VERSION="${1:-0.3.0}"
 ARCH="${2:-amd64}"
 BIN_PATH="${3:-$ROOT_DIR/target/release/velox-vpn}"
 OUT_DIR="${4:-$ROOT_DIR/dist}"
@@ -46,7 +46,7 @@ Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE}
 Depends: libgtk-4-1 (>= 4.12), libadwaita-1-0 (>= 1.5), openvpn, policykit-1 | polkitd, libsecret-tools
-Recommends: nftables
+Recommends: nftables, wireguard-tools
 Maintainer: AGlegend <arashghasemabadi600@gmail.com>
 Homepage: https://github.com/AGlegendery/Velox-Client
 Description: Lightweight native Linux OpenVPN GUI client in Rust

@@ -4,10 +4,34 @@ use std::path::{Path, PathBuf};
 
 use crate::i18n::Lang;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VpnProtocol {
+    OpenVpn,
+    WireGuard,
+}
+
+impl Default for VpnProtocol {
+    fn default() -> Self {
+        VpnProtocol::OpenVpn
+    }
+}
+
+impl VpnProtocol {
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            VpnProtocol::OpenVpn => "OVPN",
+            VpnProtocol::WireGuard => "WG",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VpnProfile {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub protocol: VpnProtocol,
     pub original_filename: String,
     /// Stored managed copy of the .ovpn config so deleting Downloads doesn't break it.
     pub config_path: PathBuf,
@@ -160,6 +184,7 @@ impl AppState {
             VpnProfile {
                 id: "lab-de-fra".into(),
                 name: "Germany — Frankfurt".into(),
+                protocol: VpnProtocol::OpenVpn,
                 original_filename: "de-fra-01.ovpn".into(),
                 config_path: PathBuf::from("lab://de-fra-01.ovpn"),
                 server_host: "fra01.velox-edge.net".into(),
@@ -176,8 +201,29 @@ impl AppState {
                 is_simulated: true,
             },
             VpnProfile {
+                id: "lab-wg-se".into(),
+                name: "Sweden — Stockholm (WireGuard)".into(),
+                protocol: VpnProtocol::WireGuard,
+                original_filename: "se-sto-wg01.conf".into(),
+                config_path: PathBuf::from("lab://se-sto-wg01.conf"),
+                server_host: "sto01.velox-wg.net".into(),
+                server_port: 51820,
+                proto: "WireGuard".into(),
+                cipher: "Curve25519 · ChaCha20".into(),
+                requires_auth: false,
+                has_saved_credentials: false,
+                saved_username_hint: None,
+                compat_notes: vec![
+                    "Kernel WireGuard tunnel · 10.2.0.2/32".into(),
+                    "Managed DNS Guard (no resolvconf needed) · 10.2.0.1".into(),
+                    "PresharedKey + Full-tunnel routing (0.0.0.0/0)".into(),
+                ],
+                is_simulated: true,
+            },
+            VpnProfile {
                 id: "lab-nl-ams".into(),
                 name: "Netherlands — Amsterdam".into(),
+                protocol: VpnProtocol::OpenVpn,
                 original_filename: "nl-ams-pro.ovpn".into(),
                 config_path: PathBuf::from("lab://nl-ams-pro.ovpn"),
                 server_host: "ams04.velox-edge.net".into(),
@@ -196,6 +242,7 @@ impl AppState {
             VpnProfile {
                 id: "lab-fi-hel".into(),
                 name: "Finland — Helsinki (Cert)".into(),
+                protocol: VpnProtocol::OpenVpn,
                 original_filename: "fi-hel-cert.ovpn".into(),
                 config_path: PathBuf::from("lab://fi-hel-cert.ovpn"),
                 server_host: "hel02.nordic-gw.io".into(),
@@ -211,6 +258,7 @@ impl AppState {
             VpnProfile {
                 id: "lab-corp-uk".into(),
                 name: "Work — London Legacy".into(),
+                protocol: VpnProtocol::OpenVpn,
                 original_filename: "corp-ldn-tcp443.ovpn".into(),
                 config_path: PathBuf::from("lab://corp-ldn-tcp443.ovpn"),
                 server_host: "vpn.acme-corp.internal".into(),

@@ -5,20 +5,27 @@ use libadwaita::prelude::*;
 use std::rc::Rc;
 
 use crate::i18n::{pango_escape, strings, Lang};
-use crate::vpn::config::ParsedOvpn;
+use crate::storage::state::VpnProtocol;
+use crate::vpn::config::ParsedConfig;
 
 pub fn show_import_dialog<F>(
     parent: &impl IsA<gtk4::Widget>,
     lang: Lang,
-    parsed: ParsedOvpn,
+    parsed: ParsedConfig,
     on_confirm: F,
 ) where
-    F: Fn(ParsedOvpn, String, bool) + 'static,
+    F: Fn(ParsedConfig, String, bool) + 'static,
 {
     let s = strings(lang);
+    let is_wg = parsed.protocol == VpnProtocol::WireGuard;
+
     let dialog = adw::Dialog::builder()
-        .title(s.import_title)
-        .content_width(470)
+        .title(if is_wg {
+            s.import_title_wg
+        } else {
+            s.import_title
+        })
+        .content_width(480)
         .build();
 
     let toolbar = adw::ToolbarView::new();
@@ -30,7 +37,11 @@ pub fn show_import_dialog<F>(
     body.set_margin_start(22);
     body.set_margin_end(22);
 
-    let subtitle = Label::new(Some(s.import_subtitle));
+    let subtitle = Label::new(Some(if is_wg {
+        s.import_subtitle_wg
+    } else {
+        s.import_subtitle
+    }));
     subtitle.set_halign(Align::Start);
     subtitle.set_xalign(0.0);
     subtitle.set_wrap(true);
@@ -49,24 +60,30 @@ pub fn show_import_dialog<F>(
 
     let server_row = adw::ActionRow::builder()
         .title(&pango_escape(&format!(
-            "{}:{}",
+            "\u{2066}{}:{}\u{2069}",
             parsed.server_host, parsed.server_port
         )))
         .subtitle(&pango_escape(&format!(
-            "{} · {}",
+            "\u{2066}{} · {}\u{2069}",
             parsed.proto, parsed.cipher
         )))
         .build();
     server_row.add_prefix(&gtk4::Image::from_icon_name("network-server-symbolic"));
     list.append(&server_row);
 
+    let auth_label = if is_wg {
+        s.cred_wg_keypair
+    } else if parsed.requires_auth {
+        s.cred_required
+    } else {
+        s.cred_cert_only
+    };
     let auth_row = adw::ActionRow::builder()
-        .title(&pango_escape(if parsed.requires_auth {
-            s.cred_required
-        } else {
-            s.cred_cert_only
-        }))
-        .subtitle(&pango_escape(&parsed.original_filename))
+        .title(&pango_escape(auth_label))
+        .subtitle(&pango_escape(&format!(
+            "\u{2066}{}\u{2069}",
+            parsed.original_filename
+        )))
         .build();
     auth_row.add_prefix(&gtk4::Image::from_icon_name(if parsed.requires_auth {
         "dialog-password-symbolic"
@@ -114,6 +131,7 @@ pub fn show_import_dialog<F>(
         let chip = Label::new(Some(&extra));
         chip.set_halign(Align::Start);
         chip.set_xalign(0.0);
+        chip.set_wrap(true);
         chip.add_css_class("velox-compat-chip");
         compat_box.append(&chip);
     }
