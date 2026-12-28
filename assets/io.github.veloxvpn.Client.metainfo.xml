@@ -20,6 +20,11 @@
   <url type="homepage">https://github.com/AGlegendery/Velox-Client</url>
   <url type="bugtracker">https://github.com/AGlegendery/Velox-Client/issues</url>
   <releases>
+    <release version="0.3.1" date="2026-12-28">
+      <description>
+        <p>Added 1-click Passwordless VPN Connect via a locked-down Polkit helper (/usr/local/libexec/velox-vpn-helper) so switching or connecting OpenVPN and WireGuard servers never repeats sudo prompts.</p>
+      </description>
+    </release>
     <release version="0.3.0" date="2026-12-28">
       <description>
         <p>Added native Linux kernel WireGuard (.conf) support alongside OpenVPN with managed DNS Guard (no resolvconf required), nftables Kill Switch, single-pkexec session telemetry, clipboard paste import, and 1-click wireguard-tools auto-installer.</p>

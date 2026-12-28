@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::storage::credentials::SavedCredentials;
 use crate::storage::state::VpnProfile;
+use crate::system::polkit;
 use crate::vpn::dns::ensure_net_helper_script;
 use crate::vpn::{ConnectionState, LogLevel, VpnEvent};
 
@@ -405,18 +406,34 @@ fn run_openvpn_session(
         }
     }
 
+    let use_helper = !is_root() && polkit::is_helper_installed();
     emit_log(
         LogLevel::Info,
         format!(
             "Starting {} via {} (mgmt 127.0.0.1:{})",
             profile.original_filename,
-            if is_root() { "openvpn" } else { "pkexec" },
+            if is_root() {
+                "openvpn"
+            } else if use_helper {
+                "velox-vpn-helper (passwordless)"
+            } else {
+                "pkexec"
+            },
             port
         ),
     );
 
     let spawn_res = if is_root() {
         Command::new(&openvpn_bin)
+            .args(&ovpn_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    } else if use_helper {
+        Command::new("pkexec")
+            .arg(polkit::HELPER_PATH)
+            .arg("openvpn")
             .args(&ovpn_args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::storage::state::VpnProfile;
+use crate::system::polkit;
 use crate::vpn::{ConnectionState, LogLevel, VpnEvent};
 
 const WG_IFACE: &str = "velox0";
@@ -273,12 +274,19 @@ fn run_wireguard_session(
         }
     };
 
+    let use_helper = !is_root() && polkit::is_helper_installed();
     emit_log(
         LogLevel::Info,
         format!(
             "Starting WireGuard tunnel ({WG_IFACE}) for {} via {}",
             profile.original_filename,
-            if is_root() { "wg-quick" } else { "pkexec" }
+            if is_root() {
+                "wg-quick"
+            } else if use_helper {
+                "velox-vpn-helper (passwordless)"
+            } else {
+                "pkexec"
+            }
         ),
     );
     if kill_switch {
@@ -292,6 +300,13 @@ fn run_wireguard_session(
     let spawn_res = if is_root() {
         Command::new("/usr/bin/env")
             .args(["bash", &script_str])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    } else if use_helper {
+        Command::new("pkexec")
+            .args([polkit::HELPER_PATH, "wireguard", &script_str])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

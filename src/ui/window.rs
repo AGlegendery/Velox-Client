@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use crate::i18n::{pango_escape, strings, Lang};
 use crate::storage::credentials::{CredentialStore, SavedCredentials};
 use crate::storage::state::{AppState, VpnProfile, VpnProtocol};
-use crate::system::{autostart, deps, updater};
+use crate::system::{autostart, deps, polkit, updater};
 use crate::system::deps::DependencyKind;
 use crate::system::updater::{ReleaseInfo, UpdateCheckResult, CURRENT_VERSION};
 use crate::ui::auth_dialog::show_auth_dialog;
@@ -124,6 +124,7 @@ pub struct WindowContext {
     row_dns_guard: adw::SwitchRow,
     row_kill_switch: adw::SwitchRow,
     row_auto_reconnect: adw::SwitchRow,
+    row_passwordless: adw::SwitchRow,
 
     group_system: adw::PreferencesGroup,
     row_close_to_tray: adw::SwitchRow,
@@ -578,10 +579,17 @@ pub fn build_main_window(
         .active(app_state.borrow().auto_reconnect)
         .build();
 
+    let row_passwordless = adw::SwitchRow::builder()
+        .title(&pango_escape(s.row_passwordless))
+        .subtitle(&pango_escape(s.row_passwordless_sub))
+        .active(polkit::is_passwordless_enabled())
+        .build();
+
     group_security.add(&row_creds);
     group_security.add(&row_dns_guard);
     group_security.add(&row_kill_switch);
     group_security.add(&row_auto_reconnect);
+    group_security.add(&row_passwordless);
     detail_vbox.append(&group_security);
 
     // =========================================================================
@@ -788,6 +796,7 @@ pub fn build_main_window(
         row_dns_guard,
         row_kill_switch,
         row_auto_reconnect,
+        row_passwordless,
         group_system,
         row_close_to_tray,
         row_autostart,
@@ -960,6 +969,46 @@ pub fn build_main_window(
             }
             c.app_state.borrow_mut().auto_reconnect = sw.is_active();
             c.app_state.borrow().save();
+        });
+    }
+    {
+        let c = ctx.clone();
+        ctx.row_passwordless.connect_active_notify(move |sw| {
+            if *c.suppress_switch_signal.borrow() {
+                return;
+            }
+            let wants_enable = sw.is_active();
+            sw.set_sensitive(false);
+            let (tx, rx) = mpsc::channel::<Result<bool, String>>();
+            polkit::set_passwordless_async(wants_enable, tx);
+
+            let c2 = c.clone();
+            let sw2 = sw.clone();
+            glib::timeout_add_local(Duration::from_millis(80), move || match rx.try_recv() {
+                Ok(Ok(enabled)) => {
+                    sw2.set_sensitive(true);
+                    let s = strings(c2.app_state.borrow().lang);
+                    c2.show_toast(if enabled {
+                        s.toast_passwordless_on
+                    } else {
+                        s.toast_passwordless_off
+                    });
+                    glib::ControlFlow::Break
+                }
+                Ok(Err(err)) => {
+                    sw2.set_sensitive(true);
+                    *c2.suppress_switch_signal.borrow_mut() = true;
+                    sw2.set_active(!wants_enable);
+                    *c2.suppress_switch_signal.borrow_mut() = false;
+                    c2.show_toast(&err);
+                    glib::ControlFlow::Break
+                }
+                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    sw2.set_sensitive(true);
+                    glib::ControlFlow::Break
+                }
+            });
         });
     }
     {
@@ -1353,6 +1402,10 @@ impl WindowContext {
             .set_title(&pango_escape(s.row_auto_reconnect));
         self.row_auto_reconnect
             .set_subtitle(&pango_escape(s.row_auto_reconnect_sub));
+        self.row_passwordless
+            .set_title(&pango_escape(s.row_passwordless));
+        self.row_passwordless
+            .set_subtitle(&pango_escape(s.row_passwordless_sub));
 
         self.group_system.set_title(&pango_escape(s.group_system));
         self.row_close_to_tray

@@ -1,5 +1,7 @@
 use std::process::{Command, Stdio};
 
+use crate::system::polkit;
+
 pub const NFT_TABLE_NAME: &str = "velox_killswitch";
 
 /// Generates a clean, fail-safe nftables ruleset blocking all non-VPN IPv4 & IPv6 traffic
@@ -80,6 +82,11 @@ pub fn emergency_disable_killswitch() -> Result<(), String> {
     let status = if is_root {
         Command::new("sh")
             .args(["-c", &script])
+            .stdin(Stdio::null())
+            .status()
+    } else if polkit::is_helper_installed() {
+        Command::new("pkexec")
+            .args([polkit::HELPER_PATH, "reset-killswitch"])
             .stdin(Stdio::null())
             .status()
     } else {

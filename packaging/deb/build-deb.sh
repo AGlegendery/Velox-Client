@@ -4,7 +4,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-VERSION="${1:-0.3.0}"
+VERSION="${1:-0.3.1}"
 ARCH="${2:-amd64}"
 BIN_PATH="${3:-$ROOT_DIR/target/release/velox-vpn}"
 OUT_DIR="${4:-$ROOT_DIR/dist}"

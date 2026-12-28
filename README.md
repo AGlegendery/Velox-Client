@@ -87,6 +87,7 @@ Inside the enchanted Adwaita Hero Card, a subtle hardware-composited **60fps Cai
 - **Built-in SHA-256 Verified Auto-Updater**: Checks GitHub Releases silently on startup (toggleable in Settings + manual *Check Now* button), shows a native emerald Update Banner & Software Update dialog with release notes, verifies downloads cryptographically against `SHA256SUMS.txt`, atomically updates `.deb` / system / local binaries, and relaunches in one click.
 - **Native Kernel WireGuard (`.conf`) Support**: Drag & drop `.conf` files or **paste WireGuard/OpenVPN configs directly from clipboard**! Runs via a single `pkexec` kernel session with real-time `wg show` telemetry, managed DNS Guard (never crashes on missing `resolvconf`!), `nftables` Kill Switch, strict `0600` private-key storage, and 1-click `wireguard-tools` auto-installer if missing.
 - **Single-Instance & Automatic Desktop Entry**: Enforces strict single-instance execution via D-Bus (`io.github.veloxvpn.Client`) so re-launching brings your running or tray-minimized window right to front without conflicting tunnels; on first run, automatically installs `~/.local/share/applications/velox-vpn.desktop` and its vector app icon with zero sudo required.
+- **1-Click Passwordless VPN Connect (Polkit)**: Optional toggle under *Credentials & Protection* installs a locked-down `/usr/local/libexec/velox-vpn-helper` + Polkit rule with a single admin prompt so connecting, switching OpenVPN/WireGuard servers, or resetting Kill Switch never asks for your sudo password again.
 
 ### 5. Enchanted Adwaita Native + 6 Live Themes + English & فارسی (RTL)
 Open the **2×3 Live Appearance & Themes Gallery** to preview and switch palettes instantaneously without restarting:
@@ -141,12 +142,12 @@ Instant **English / فارسی (RTL)** toggle in the headerbar with native Pango
 
 ## Installation
 
-### Option 1: Prebuilt Debian / Ubuntu `.deb` Package (`v0.3.0`)
+### Option 1: Prebuilt Debian / Ubuntu `.deb` Package (`v0.3.1`)
 
-Download `velox-vpn_0.3.0_amd64.deb` from [GitHub Releases](https://github.com/AGlegendery/Velox-Client/releases/latest) and install with one command:
+Download `velox-vpn_0.3.1_amd64.deb` from [GitHub Releases](https://github.com/AGlegendery/Velox-Client/releases/latest) and install with one command:
 
 ```bash
-sudo apt install ./velox-vpn_0.3.0_amd64.deb
+sudo apt install ./velox-vpn_0.3.1_amd64.deb
 ```
 
 ### Option 2: Arch Linux (`PKGBUILD` / AUR)
@@ -157,12 +158,12 @@ cd Velox-Client/packaging/aur
 makepkg -si
 ```
 
-### Option 3: Prebuilt Universal Linux `x86_64` Tarball (`v0.3.0`)
+### Option 3: Prebuilt Universal Linux `x86_64` Tarball (`v0.3.1`)
 
-Grab `velox-vpn-v0.3.0-linux-x86_64.tar.gz` from [GitHub Releases](https://github.com/AGlegendery/Velox-Client/releases/latest):
+Grab `velox-vpn-v0.3.1-linux-x86_64.tar.gz` from [GitHub Releases](https://github.com/AGlegendery/Velox-Client/releases/latest):
 
 ```bash
-tar -xzf velox-vpn-v0.3.0-linux-x86_64.tar.gz
+tar -xzf velox-vpn-v0.3.1-linux-x86_64.tar.gz
 sudo install -Dm755 velox-vpn /usr/local/bin/velox-vpn
 sudo install -Dm644 velox-vpn.desktop /usr/share/applications/velox-vpn.desktop
 sudo install -Dm644 io.github.veloxvpn.policy /usr/share/polkit-1/actions/io.github.veloxvpn.policy
