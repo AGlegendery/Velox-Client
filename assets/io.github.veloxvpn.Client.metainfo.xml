@@ -20,6 +20,11 @@
   <url type="homepage">https://github.com/AGlegendery/Velox-Client</url>
   <url type="bugtracker">https://github.com/AGlegendery/Velox-Client/issues</url>
   <releases>
+    <release version="0.4.0" date="2027-01-01">
+      <description>
+        <p>Added isolated Default / ProtonVPN profile workspaces via the top-left Profiles dropdown, a 3-step native ProtonVPN SRP-6a + 2FA Login Wizard (Free vs Plus/Pro tier detection + optional API proxy), a Geo-IP Iran IPv6 auto-filter and hardware-scaled 4–24 worker parallel server scanner ranking reachable servers fastest-to-slowest, plus sidebar profile pinning and smooth drag-and-drop vertical reordering.</p>
+      </description>
+    </release>
     <release version="0.3.2" date="2027-01-01">
       <description>
         <p>Fixed Wayland/X11 Drag &amp; Drop (Capture phase, multi-MIME) and Clipboard Paste (FileList/URI-list, wl-paste/xclip fallback, manual paste dialog, Ctrl+V), fixed instant config switching across OpenVPN and WireGuard via a unified teardown barrier, and added safe cgroup v2 + nftables Bypass Apps (Split Tunneling).</p>

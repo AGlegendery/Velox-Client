@@ -3,9 +3,9 @@ use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, CssProvider, DropTarget, Image, Label, ListBox, ListBoxRow,
-    MenuButton, Orientation, Overlay, ScrolledWindow, SelectionMode, Stack, TextBuffer, TextView,
-    WrapMode,
+    Align, Box as GtkBox, Button, CssProvider, DragSource, DropTarget, Image, Label, ListBox,
+    ListBoxRow, MenuButton, Orientation, Overlay, Popover, ProgressBar, ScrolledWindow,
+    SelectionMode, Separator, Stack, TextBuffer, TextView, WrapMode,
 };
 use libadwaita as adw;
 use libadwaita::prelude::*;
@@ -13,13 +13,17 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::process::Command;
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::i18n::{pango_escape, strings, Lang};
+use crate::proton::api::{
+    logout_proton_remote, materialize_proton_profile, ProtonSessionSecrets,
+};
 use crate::storage::credentials::{CredentialStore, SavedCredentials};
-use crate::storage::state::{AppState, VpnProfile, VpnProtocol};
+use crate::storage::state::{AppState, ProfileSource, VpnProfile, VpnProtocol};
 use crate::system::{autostart, deps, polkit, updater};
 use crate::system::deps::DependencyKind;
 use crate::system::updater::{ReleaseInfo, UpdateCheckResult, CURRENT_VERSION};
@@ -28,12 +32,14 @@ use crate::ui::bypass_dialog::show_bypass_apps_dialog;
 use crate::ui::deps_dialog::show_install_dependency_dialog;
 use crate::ui::import_dialog::show_import_dialog;
 use crate::ui::particles::{ParticleCanvas, ParticleMode};
+use crate::ui::proton_wizard::show_proton_wizard;
 use crate::ui::theme_dialog::show_theme_gallery;
 use crate::ui::themes::{apply_theme, find_theme};
 use crate::ui::tray::{SystemTray, TrayCommand, TrayProfileItem, TraySnapshot};
 use crate::ui::update_dialog::show_update_dialog;
 use crate::vpn::config::{import_parsed_profile, parse_config_file, parse_config_str, ParsedConfig};
 use crate::vpn::killswitch::emergency_disable_killswitch;
+use crate::vpn::scanner::{recommended_worker_count, start_proton_server_scan, ScanEvent, ScanStage};
 use crate::vpn::{ConnectionState, LabNetworkPreset, LogLevel, VpnController, VpnEvent};
 
 #[derive(Clone)]
@@ -80,9 +86,30 @@ pub struct WindowContext {
     sidebar_page: adw::NavigationPage,
     content_page: adw::NavigationPage,
     sidebar_list: ListBox,
+    workspace_menu_btn: MenuButton,
+    workspace_btn_label: Label,
+    workspace_popover: Popover,
+    workspace_popover_box: GtkBox,
     import_header_btn: Button,
     paste_header_btn: Button,
+    drop_btn: Button,
     drop_btn_label: Label,
+
+    // ProtonVPN sidebar control panel & live scan state
+    proton_panel: GtkBox,
+    proton_user_lbl: Label,
+    proton_plan_badge: Label,
+    proton_iran_badge: Label,
+    proton_workers_badge: Label,
+    proton_scan_progress: ProgressBar,
+    proton_scan_status_lbl: Label,
+    proton_scan_btn: Button,
+    proton_settings_btn: Button,
+    proton_scanning: Rc<RefCell<bool>>,
+    proton_scan_cancel: Rc<RefCell<Option<Arc<AtomicBool>>>>,
+    proton_force_iran_filter: Rc<RefCell<bool>>,
+    lab_proton_secrets: Rc<RefCell<Option<ProtonSessionSecrets>>>,
+
     lang_btn: Button,
     theme_btn: Button,
     lab_bar: GtkBox,
@@ -216,6 +243,33 @@ pub fn build_main_window(
     sidebar_toolbar.add_css_class("velox-sidebar");
 
     let sidebar_header = adw::HeaderBar::new();
+    sidebar_header.set_show_title(false);
+
+    // Top-left "Profiles ▾" / "ProtonVPN ▾" workspace dropdown button
+    let workspace_popover_box = GtkBox::new(Orientation::Vertical, 4);
+    workspace_popover_box.set_margin_top(6);
+    workspace_popover_box.set_margin_bottom(6);
+    workspace_popover_box.set_margin_start(6);
+    workspace_popover_box.set_margin_end(6);
+    workspace_popover_box.set_width_request(238);
+
+    let workspace_popover = Popover::new();
+    workspace_popover.set_child(Some(&workspace_popover_box));
+
+    let ws_btn_inner = GtkBox::new(Orientation::Horizontal, 5);
+    let workspace_btn_label = Label::new(Some(s.profiles));
+    workspace_btn_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    let ws_arrow = Image::from_icon_name("pan-down-symbolic");
+    ws_btn_inner.append(&workspace_btn_label);
+    ws_btn_inner.append(&ws_arrow);
+
+    let workspace_menu_btn = MenuButton::new();
+    workspace_menu_btn.set_child(Some(&ws_btn_inner));
+    workspace_menu_btn.set_popover(Some(&workspace_popover));
+    workspace_menu_btn.add_css_class("velox-ws-btn");
+    workspace_menu_btn.set_tooltip_text(Some(s.ws_add_proton));
+    sidebar_header.pack_start(&workspace_menu_btn);
+
     let import_header_btn = Button::new();
     let imp_inner = GtkBox::new(Orientation::Horizontal, 5);
     imp_inner.append(&Image::from_icon_name("list-add-symbolic"));
@@ -233,8 +287,77 @@ pub fn build_main_window(
 
     sidebar_toolbar.add_top_bar(&sidebar_header);
 
-    let sidebar_body = GtkBox::new(Orientation::Vertical, 8);
+    let sidebar_body = GtkBox::new(Orientation::Vertical, 6);
     sidebar_body.set_vexpand(true);
+
+    // ProtonVPN Workspace Control Card (visible ONLY in Proton workspace when signed in)
+    let proton_panel = GtkBox::new(Orientation::Vertical, 7);
+    proton_panel.add_css_class("velox-proton-panel");
+    proton_panel.set_visible(false);
+
+    let proton_top_row = GtkBox::new(Orientation::Horizontal, 6);
+    proton_top_row.set_valign(Align::Center);
+    let proton_user_lbl = Label::new(None);
+    proton_user_lbl.set_halign(Align::Start);
+    proton_user_lbl.set_xalign(0.0);
+    proton_user_lbl.set_hexpand(true);
+    proton_user_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    proton_user_lbl.add_css_class("caption");
+    proton_user_lbl.add_css_class("velox-mono");
+    let proton_plan_badge = Label::new(None);
+    proton_plan_badge.add_css_class("velox-proton-badge");
+    proton_top_row.append(&proton_user_lbl);
+    proton_top_row.append(&proton_plan_badge);
+    proton_panel.append(&proton_top_row);
+
+    let proton_badges_row = GtkBox::new(Orientation::Horizontal, 6);
+    let proton_iran_badge = Label::new(None);
+    proton_iran_badge.add_css_class("velox-proton-badge");
+    proton_iran_badge.add_css_class("iran");
+    proton_iran_badge.set_visible(false);
+    let proton_workers_badge = Label::new(Some(
+        &s.proton_scan_workers_fmt
+            .replace("{w}", &recommended_worker_count().to_string()),
+    ));
+    proton_workers_badge.add_css_class("velox-ws-count");
+    proton_badges_row.append(&proton_iran_badge);
+    proton_badges_row.append(&proton_workers_badge);
+    proton_panel.append(&proton_badges_row);
+
+    let proton_scan_progress = ProgressBar::new();
+    proton_scan_progress.add_css_class("velox-proton-progress");
+    proton_scan_progress.set_visible(false);
+    proton_panel.append(&proton_scan_progress);
+
+    let proton_scan_status_lbl = Label::new(None);
+    proton_scan_status_lbl.set_halign(Align::Start);
+    proton_scan_status_lbl.set_xalign(0.0);
+    proton_scan_status_lbl.set_wrap(true);
+    proton_scan_status_lbl.add_css_class("caption");
+    proton_scan_status_lbl.add_css_class("velox-muted");
+    proton_scan_status_lbl.set_visible(false);
+    proton_panel.append(&proton_scan_status_lbl);
+
+    let proton_btn_row = GtkBox::new(Orientation::Horizontal, 6);
+    let proton_scan_btn = Button::new();
+    let scan_inner = GtkBox::new(Orientation::Horizontal, 5);
+    scan_inner.set_halign(Align::Center);
+    scan_inner.append(&Image::from_icon_name("view-refresh-symbolic"));
+    scan_inner.append(&Label::new(Some(s.proton_update_scan_btn)));
+    proton_scan_btn.set_child(Some(&scan_inner));
+    proton_scan_btn.add_css_class("suggested-action");
+    proton_scan_btn.add_css_class("pill");
+    proton_scan_btn.set_hexpand(true);
+
+    let proton_settings_btn = Button::from_icon_name("emblem-system-symbolic");
+    proton_settings_btn.add_css_class("flat");
+    proton_settings_btn.set_tooltip_text(Some(s.ws_switch_proton_account));
+
+    proton_btn_row.append(&proton_scan_btn);
+    proton_btn_row.append(&proton_settings_btn);
+    proton_panel.append(&proton_btn_row);
+
+    sidebar_body.append(&proton_panel);
 
     let sidebar_list = ListBox::new();
     sidebar_list.add_css_class("navigation-sidebar");
@@ -778,9 +901,27 @@ pub fn build_main_window(
         sidebar_page,
         content_page,
         sidebar_list,
+        workspace_menu_btn,
+        workspace_btn_label,
+        workspace_popover,
+        workspace_popover_box,
         import_header_btn,
         paste_header_btn,
+        drop_btn: drop_btn.clone(),
         drop_btn_label,
+        proton_panel,
+        proton_user_lbl,
+        proton_plan_badge,
+        proton_iran_badge,
+        proton_workers_badge,
+        proton_scan_progress,
+        proton_scan_status_lbl,
+        proton_scan_btn,
+        proton_settings_btn,
+        proton_scanning: Rc::new(RefCell::new(false)),
+        proton_scan_cancel: Rc::new(RefCell::new(None)),
+        proton_force_iran_filter: Rc::new(RefCell::new(false)),
+        lab_proton_secrets: Rc::new(RefCell::new(None)),
         lang_btn,
         theme_btn,
         lab_bar,
@@ -840,8 +981,31 @@ pub fn build_main_window(
         suppress_switch_signal: Rc::new(RefCell::new(false)),
     };
 
+    ctx.refresh_workspace_chrome();
     ctx.rebuild_sidebar();
     ctx.refresh_detail();
+
+    // Refresh workspace popover rows every time the top-left "Profiles ▾" menu opens
+    {
+        let c = ctx.clone();
+        ctx.workspace_popover.connect_show(move |_| {
+            c.refresh_workspace_popover();
+        });
+    }
+
+    // Proton "Update & Scan" / "Stop & Keep" button + Proton account wizard button
+    {
+        let c = ctx.clone();
+        ctx.proton_scan_btn.connect_clicked(move |_| {
+            c.on_proton_scan_button_clicked();
+        });
+    }
+    {
+        let c = ctx.clone();
+        ctx.proton_settings_btn.connect_clicked(move |_| {
+            c.open_proton_wizard();
+        });
+    }
 
     // Start native Linux System Tray (org.kde.StatusNotifierItem + com.canonical.dbusmenu)
     {
@@ -883,7 +1047,7 @@ pub fn build_main_window(
         });
     }
 
-    // Sidebar profile selection
+    // Sidebar profile selection (uses active workspace visible list so Default & Proton never mix!)
     {
         let c = ctx.clone();
         ctx.sidebar_list.connect_row_selected(move |_, row_opt| {
@@ -892,9 +1056,14 @@ pub fn build_main_window(
             }
             if let Some(row) = row_opt {
                 let idx = row.index() as usize;
-                let picked_id = c.app_state.borrow().profiles.get(idx).map(|p| p.id.clone());
+                let picked_id = c
+                    .app_state
+                    .borrow()
+                    .visible_profiles()
+                    .get(idx)
+                    .map(|p| p.id.clone());
                 if let Some(id) = picked_id {
-                    c.app_state.borrow_mut().selected_profile_id = Some(id);
+                    c.app_state.borrow_mut().set_selected_profile(Some(id));
                     c.app_state.borrow().save();
                     c.refresh_detail();
                 }
@@ -910,14 +1079,24 @@ pub fn build_main_window(
         });
     }
 
-    // Import buttons + Paste from clipboard
-    for btn in [
-        ctx.import_header_btn.clone(),
-        drop_btn.clone(),
-        ctx.empty_import_btn.clone(),
-    ] {
+    // Import buttons + Empty-state contextual CTA + Paste from clipboard
+    for btn in [ctx.import_header_btn.clone(), drop_btn.clone()] {
         let c = ctx.clone();
         btn.connect_clicked(move |_| c.open_file_chooser());
+    }
+    {
+        let c = ctx.clone();
+        ctx.empty_import_btn.connect_clicked(move |_| {
+            let (ws, has_proton) = {
+                let st = c.app_state.borrow();
+                (st.active_workspace, st.proton_account.is_some())
+            };
+            match ws {
+                ProfileSource::Default => c.open_file_chooser(),
+                ProfileSource::Proton if !has_proton => c.open_proton_wizard(),
+                ProfileSource::Proton => c.on_proton_scan_button_clicked(),
+            }
+        });
     }
     {
         let c = ctx.clone();
@@ -1260,6 +1439,7 @@ pub fn build_main_window(
                 }
                 c.app_state.borrow_mut().remove_lab_profiles();
             }
+            c.refresh_workspace_chrome();
             c.rebuild_sidebar();
             c.refresh_detail();
         });
@@ -1401,12 +1581,613 @@ pub fn build_main_window(
 impl WindowContext {
     fn selected_profile(&self) -> Option<VpnProfile> {
         let st = self.app_state.borrow();
-        if let Some(ref id) = st.selected_profile_id {
-            if let Some(p) = st.profiles.iter().find(|p| &p.id == id) {
-                return Some(p.clone());
+        st.selected_profile_in_active_workspace().cloned()
+    }
+
+    fn refresh_workspace_chrome(&self) {
+        let (lang, ws, proton_acc) = {
+            let st = self.app_state.borrow();
+            (st.lang, st.active_workspace, st.proton_account.clone())
+        };
+        let s = strings(lang);
+        let scanning = *self.proton_scanning.borrow();
+
+        match ws {
+            ProfileSource::Default => {
+                self.workspace_btn_label.set_text(s.profiles);
+                self.workspace_menu_btn.remove_css_class("proton-active");
+                self.import_header_btn.set_visible(true);
+                self.paste_header_btn.set_visible(true);
+                self.drop_btn.set_visible(true);
+                self.proton_panel.set_visible(false);
+            }
+            ProfileSource::Proton => {
+                self.workspace_btn_label.set_text(s.ws_proton);
+                self.workspace_menu_btn.add_css_class("proton-active");
+                self.import_header_btn.set_visible(false);
+                self.paste_header_btn.set_visible(false);
+                self.drop_btn.set_visible(false);
+                if let Some(acc) = proton_acc {
+                    self.proton_panel.set_visible(true);
+                    self.proton_user_lbl.set_text(&acc.username);
+                    let badge_txt = if acc.max_tier == 0 {
+                        "Free"
+                    } else {
+                        "Plus / Pro"
+                    };
+                    self.proton_plan_badge.set_text(badge_txt);
+                    self.proton_workers_badge.set_text(
+                        &s.proton_scan_workers_fmt
+                            .replace("{w}", &recommended_worker_count().to_string()),
+                    );
+                    let is_ir = acc
+                        .last_detected_country
+                        .as_deref()
+                        .map(|c| c.eq_ignore_ascii_case("IR"))
+                        .unwrap_or(false)
+                        || *self.proton_force_iran_filter.borrow();
+                    if is_ir && acc.last_ipv6_filtered_count > 0 {
+                        self.proton_iran_badge.set_text(
+                            &s.proton_scan_iran_badge_fmt
+                                .replace("{n}", &acc.last_ipv6_filtered_count.to_string()),
+                        );
+                        self.proton_iran_badge.set_visible(true);
+                    } else {
+                        self.proton_iran_badge.set_visible(false);
+                    }
+                    self.proton_settings_btn
+                        .set_tooltip_text(Some(s.ws_switch_proton_account));
+                    self.update_proton_scan_button_visual(scanning);
+                } else {
+                    self.proton_panel.set_visible(false);
+                }
             }
         }
-        st.profiles.first().cloned()
+    }
+
+    fn update_proton_scan_button_visual(&self, scanning: bool) {
+        let s = strings(self.app_state.borrow().lang);
+        let inner = GtkBox::new(Orientation::Horizontal, 5);
+        inner.set_halign(Align::Center);
+        if scanning {
+            inner.append(&Image::from_icon_name("media-playback-stop-symbolic"));
+            inner.append(&Label::new(Some(s.proton_stop_keep_btn)));
+            self.proton_scan_btn.remove_css_class("suggested-action");
+            self.proton_scan_btn.add_css_class("destructive-action");
+        } else {
+            inner.append(&Image::from_icon_name("view-refresh-symbolic"));
+            inner.append(&Label::new(Some(s.proton_update_scan_btn)));
+            self.proton_scan_btn.remove_css_class("destructive-action");
+            self.proton_scan_btn.add_css_class("suggested-action");
+        }
+        self.proton_scan_btn.set_child(Some(&inner));
+    }
+
+    fn refresh_workspace_popover(&self) {
+        while let Some(child) = self.workspace_popover_box.first_child() {
+            self.workspace_popover_box.remove(&child);
+        }
+
+        let (lang, ws, def_count, pro_count, proton_acc) = {
+            let st = self.app_state.borrow();
+            (
+                st.lang,
+                st.active_workspace,
+                st.workspace_count(ProfileSource::Default),
+                st.workspace_count(ProfileSource::Proton),
+                st.proton_account.clone(),
+            )
+        };
+        let s = strings(lang);
+
+        // 1. Default Profiles workspace item
+        let def_btn = Button::new();
+        def_btn.add_css_class("flat");
+        def_btn.add_css_class("velox-ws-popover-btn");
+        if ws == ProfileSource::Default {
+            def_btn.add_css_class("active");
+        }
+        let def_row = GtkBox::new(Orientation::Horizontal, 8);
+        def_row.set_valign(Align::Center);
+        def_row.append(&Image::from_icon_name("folder-symbolic"));
+        let def_col = GtkBox::new(Orientation::Vertical, 1);
+        def_col.set_hexpand(true);
+        let def_lbl = Label::new(Some(s.ws_default));
+        def_lbl.set_halign(Align::Start);
+        def_lbl.set_xalign(0.0);
+        def_lbl.add_css_class("heading");
+        let def_sub = Label::new(Some(s.ws_default_sub));
+        def_sub.set_halign(Align::Start);
+        def_sub.set_xalign(0.0);
+        def_sub.add_css_class("caption");
+        def_sub.add_css_class("velox-muted");
+        def_col.append(&def_lbl);
+        def_col.append(&def_sub);
+        def_row.append(&def_col);
+        let def_cnt = Label::new(Some(&def_count.to_string()));
+        def_cnt.add_css_class("velox-ws-count");
+        def_row.append(&def_cnt);
+        if ws == ProfileSource::Default {
+            def_row.append(&Image::from_icon_name("object-select-symbolic"));
+        }
+        def_btn.set_child(Some(&def_row));
+        {
+            let c = self.clone();
+            def_btn.connect_clicked(move |_| {
+                c.workspace_popover.popdown();
+                c.switch_workspace(ProfileSource::Default);
+            });
+        }
+        self.workspace_popover_box.append(&def_btn);
+
+        // 2. ProtonVPN workspace item
+        let pro_btn = Button::new();
+        pro_btn.add_css_class("flat");
+        pro_btn.add_css_class("velox-ws-popover-btn");
+        if ws == ProfileSource::Proton {
+            pro_btn.add_css_class("active");
+        }
+        let pro_row = GtkBox::new(Orientation::Horizontal, 8);
+        pro_row.set_valign(Align::Center);
+        pro_row.append(&Image::from_icon_name("security-high-symbolic"));
+        let pro_col = GtkBox::new(Orientation::Vertical, 1);
+        pro_col.set_hexpand(true);
+        let pro_lbl = Label::new(Some(s.ws_proton));
+        pro_lbl.set_halign(Align::Start);
+        pro_lbl.set_xalign(0.0);
+        pro_lbl.add_css_class("heading");
+        let pro_sub_txt = match proton_acc.as_ref() {
+            Some(acc) => format!(
+                "{} · {}",
+                acc.username,
+                if acc.max_tier == 0 { "Free" } else { "Plus/Pro" }
+            ),
+            None => s.ws_proton_not_connected.to_string(),
+        };
+        let pro_sub = Label::new(Some(&pro_sub_txt));
+        pro_sub.set_halign(Align::Start);
+        pro_sub.set_xalign(0.0);
+        pro_sub.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        pro_sub.add_css_class("caption");
+        pro_sub.add_css_class("velox-muted");
+        pro_col.append(&pro_lbl);
+        pro_col.append(&pro_sub);
+        pro_row.append(&pro_col);
+        if proton_acc.is_some() {
+            let pro_cnt = Label::new(Some(&pro_count.to_string()));
+            pro_cnt.add_css_class("velox-ws-count");
+            pro_row.append(&pro_cnt);
+        }
+        if ws == ProfileSource::Proton {
+            pro_row.append(&Image::from_icon_name("object-select-symbolic"));
+        }
+        pro_btn.set_child(Some(&pro_row));
+        {
+            let c = self.clone();
+            pro_btn.connect_clicked(move |_| {
+                c.workspace_popover.popdown();
+                c.switch_workspace(ProfileSource::Proton);
+            });
+        }
+        self.workspace_popover_box.append(&pro_btn);
+
+        self.workspace_popover_box
+            .append(&Separator::new(Orientation::Horizontal));
+
+        // 3. "+ Add Proton Account" (or "Switch Proton Account") wizard launcher
+        let add_lbl_txt = if proton_acc.is_some() {
+            s.ws_switch_proton_account
+        } else {
+            s.ws_add_proton
+        };
+        let add_btn = Button::new();
+        add_btn.add_css_class("flat");
+        add_btn.add_css_class("velox-ws-popover-btn");
+        let add_row = GtkBox::new(Orientation::Horizontal, 8);
+        add_row.append(&Image::from_icon_name("list-add-symbolic"));
+        let add_lbl = Label::new(Some(add_lbl_txt));
+        add_lbl.set_halign(Align::Start);
+        add_lbl.set_xalign(0.0);
+        add_lbl.add_css_class("heading");
+        add_row.append(&add_lbl);
+        add_btn.set_child(Some(&add_row));
+        {
+            let c = self.clone();
+            add_btn.connect_clicked(move |_| {
+                c.workspace_popover.popdown();
+                c.open_proton_wizard();
+            });
+        }
+        self.workspace_popover_box.append(&add_btn);
+
+        // 4. Sign Out ProtonVPN (only when signed in)
+        if proton_acc.is_some() {
+            let out_btn = Button::new();
+            out_btn.add_css_class("velox-flat-danger");
+            let out_row = GtkBox::new(Orientation::Horizontal, 8);
+            out_row.append(&Image::from_icon_name("system-log-out-symbolic"));
+            let out_lbl = Label::new(Some(s.ws_signout_proton));
+            out_lbl.set_halign(Align::Start);
+            out_lbl.set_xalign(0.0);
+            out_row.append(&out_lbl);
+            out_btn.set_child(Some(&out_row));
+            {
+                let c = self.clone();
+                out_btn.connect_clicked(move |_| {
+                    c.workspace_popover.popdown();
+                    c.confirm_signout_proton();
+                });
+            }
+            self.workspace_popover_box.append(&out_btn);
+        }
+    }
+
+    fn switch_workspace(&self, target: ProfileSource) {
+        {
+            let mut st = self.app_state.borrow_mut();
+            st.switch_workspace(target);
+            st.save();
+        }
+        self.refresh_workspace_chrome();
+        self.rebuild_sidebar();
+        self.refresh_detail();
+    }
+
+    fn open_proton_wizard(&self) {
+        let lang = self.app_state.borrow().lang;
+        let existing = self.app_state.borrow().proton_account.clone();
+        let lab = *self.lab_mode.borrow();
+        let c = self.clone();
+        show_proton_wizard(&self.window, lang, existing.as_ref(), lab, move |res| {
+            if res.account.is_lab_demo {
+                *c.lab_proton_secrets.borrow_mut() = Some(res.secrets.clone());
+            } else if let Err(e) = res.secrets.save_to_vault(&c.cred_store) {
+                c.show_toast(&e);
+            }
+            *c.proton_force_iran_filter.borrow_mut() = res.force_iran_ipv6_filter;
+            {
+                let mut st = c.app_state.borrow_mut();
+                st.proton_account = Some(res.account);
+                st.switch_workspace(ProfileSource::Proton);
+                st.save();
+            }
+            c.refresh_workspace_chrome();
+            c.rebuild_sidebar();
+            c.refresh_detail();
+            if res.start_scan_now {
+                c.start_proton_scan(Some(res.force_iran_ipv6_filter));
+            }
+        });
+    }
+
+    fn confirm_signout_proton(&self) {
+        let lang = self.app_state.borrow().lang;
+        let (heading, body, cancel_lbl, ok_lbl) = match lang {
+            Lang::En => (
+                "Sign out of ProtonVPN?",
+                "This clears your ProtonVPN tokens and removes Proton servers. Your Default manual profiles stay untouched.",
+                "Cancel",
+                "Sign Out",
+            ),
+            Lang::Fa => (
+                "خروج از اکانت پروتون VPN؟",
+                "توکن‌های پروتون و لیست سرورهای پروتون پاک می‌شوند. کانفیگ‌های شخصی (پیش‌فرض) شما دست‌نخورده می‌مانند.",
+                "لغو",
+                "خروج از اکانت",
+            ),
+        };
+        let alert = adw::AlertDialog::builder()
+            .heading(heading)
+            .body(body)
+            .build();
+        alert.add_response("cancel", cancel_lbl);
+        alert.add_response("signout", ok_lbl);
+        alert.set_response_appearance("signout", adw::ResponseAppearance::Destructive);
+        alert.set_default_response(Some("cancel"));
+        alert.set_close_response("cancel");
+
+        let c = self.clone();
+        alert.connect_response(None, move |_, resp| {
+            if resp == "signout" {
+                if let Some(cancel) = c.proton_scan_cancel.borrow_mut().take() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                *c.proton_scanning.borrow_mut() = false;
+
+                // Disconnect only if currently connected to a Proton profile
+                let active_is_proton = c
+                    .active_profile_id
+                    .borrow()
+                    .as_ref()
+                    .and_then(|id| {
+                        c.app_state
+                            .borrow()
+                            .profiles
+                            .iter()
+                            .find(|p| &p.id == id)
+                            .map(|p| p.source == ProfileSource::Proton)
+                    })
+                    .unwrap_or(false);
+                if active_is_proton {
+                    c.disconnect_current();
+                }
+
+                let proxy_opt = c
+                    .app_state
+                    .borrow()
+                    .proton_account
+                    .as_ref()
+                    .and_then(|a| a.proxy_url.clone());
+                if let Some(sec) = ProtonSessionSecrets::load_from_vault(&c.cred_store) {
+                    thread::spawn(move || {
+                        logout_proton_remote(&sec, proxy_opt.as_deref());
+                    });
+                }
+                ProtonSessionSecrets::clear_from_vault(&c.cred_store);
+                *c.lab_proton_secrets.borrow_mut() = None;
+
+                {
+                    let mut st = c.app_state.borrow_mut();
+                    st.clear_proton_workspace();
+                    st.save();
+                }
+                let s = strings(c.app_state.borrow().lang);
+                c.show_toast(s.proton_signed_out_toast);
+                c.refresh_workspace_chrome();
+                c.rebuild_sidebar();
+                c.refresh_detail();
+            }
+        });
+        alert.present(Some(&self.window));
+    }
+
+    fn on_proton_scan_button_clicked(&self) {
+        if *self.proton_scanning.borrow() {
+            if let Some(flag) = self.proton_scan_cancel.borrow().as_ref() {
+                flag.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
+        self.start_proton_scan(None);
+    }
+
+    fn start_proton_scan(&self, force_iran_override: Option<bool>) {
+        if *self.proton_scanning.borrow() {
+            return;
+        }
+        let Some(account) = self.app_state.borrow().proton_account.clone() else {
+            self.open_proton_wizard();
+            return;
+        };
+        let secrets = if account.is_lab_demo {
+            match self.lab_proton_secrets.borrow().clone() {
+                Some(sec) => sec,
+                None => crate::proton::api::lab_demo_proton_account(account.max_tier > 0).1,
+            }
+        } else {
+            match ProtonSessionSecrets::load_from_vault(&self.cred_store) {
+                Some(sec) => sec,
+                None => {
+                    self.open_proton_wizard();
+                    return;
+                }
+            }
+        };
+
+        let force_iran = force_iran_override.unwrap_or(*self.proton_force_iran_filter.borrow());
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        *self.proton_scanning.borrow_mut() = true;
+        *self.proton_scan_cancel.borrow_mut() = Some(Arc::clone(&cancel_flag));
+
+        self.update_proton_scan_button_visual(true);
+        self.proton_scan_progress.set_fraction(0.0);
+        self.proton_scan_progress.set_visible(true);
+        self.proton_scan_status_lbl.set_visible(true);
+        let s = strings(self.app_state.borrow().lang);
+        self.proton_scan_status_lbl.set_text(s.proton_scan_detecting);
+
+        let (tx, rx) = mpsc::channel::<ScanEvent>();
+        start_proton_server_scan(
+            account.clone(),
+            secrets.clone(),
+            force_iran,
+            cancel_flag,
+            tx,
+        );
+
+        let c = self.clone();
+        let initial_secrets = secrets;
+        let proto_pref = account.protocol_pref;
+        let is_lab = account.is_lab_demo;
+
+        glib::timeout_add_local(Duration::from_millis(60), move || {
+            let mut finished = false;
+            while let Ok(ev) = rx.try_recv() {
+                let s = strings(c.app_state.borrow().lang);
+                match ev {
+                    ScanEvent::Stage(ScanStage::DetectingLocation) => {
+                        c.proton_scan_status_lbl.set_text(s.proton_scan_detecting);
+                        c.proton_scan_progress.pulse();
+                    }
+                    ScanEvent::Stage(ScanStage::FetchingServers) => {
+                        c.proton_scan_status_lbl.set_text(s.proton_scan_fetching);
+                        c.proton_scan_progress.pulse();
+                    }
+                    ScanEvent::Stage(ScanStage::Scanning {
+                        total,
+                        workers,
+                        ipv6_removed,
+                        iran_filter_active,
+                    }) => {
+                        c.proton_workers_badge.set_text(
+                            &s.proton_scan_workers_fmt
+                                .replace("{w}", &workers.to_string()),
+                        );
+                        if iran_filter_active {
+                            c.proton_iran_badge.set_text(
+                                &s.proton_scan_iran_badge_fmt
+                                    .replace("{n}", &ipv6_removed.to_string()),
+                            );
+                            c.proton_iran_badge.set_visible(true);
+                        } else {
+                            c.proton_iran_badge.set_visible(false);
+                        }
+                        c.proton_scan_progress.set_fraction(0.0);
+                        let txt = s
+                            .proton_scan_progress_fmt
+                            .replace("{tested}", "0")
+                            .replace("{total}", &total.to_string())
+                            .replace("{found}", "0");
+                        c.proton_scan_status_lbl.set_text(&txt);
+                    }
+                    ScanEvent::Progress {
+                        tested,
+                        total,
+                        reachable,
+                        best_ms,
+                    } => {
+                        let frac = if total == 0 {
+                            1.0
+                        } else {
+                            (tested as f64 / total as f64).clamp(0.0, 1.0)
+                        };
+                        c.proton_scan_progress.set_fraction(frac);
+                        let mut txt = s
+                            .proton_scan_progress_fmt
+                            .replace("{tested}", &tested.to_string())
+                            .replace("{total}", &total.to_string())
+                            .replace("{found}", &reachable.to_string());
+                        if let Some(ms) = best_ms {
+                            txt.push_str(&format!(" · \u{2066}{ms} ms\u{2069}"));
+                        }
+                        c.proton_scan_status_lbl.set_text(&txt);
+                    }
+                    ScanEvent::Finished {
+                        results,
+                        detected_country,
+                        ipv6_removed,
+                        iran_filter_active,
+                        updated_tier,
+                        updated_plan_title,
+                        updated_secrets,
+                    } => {
+                        finished = true;
+                        *c.proton_scanning.borrow_mut() = false;
+                        *c.proton_scan_cancel.borrow_mut() = None;
+                        c.proton_scan_progress.set_visible(false);
+                        c.proton_scan_status_lbl.set_visible(false);
+                        c.update_proton_scan_button_visual(false);
+
+                        let effective_secrets = updated_secrets
+                            .clone()
+                            .unwrap_or_else(|| initial_secrets.clone());
+                        if !is_lab {
+                            let _ = effective_secrets.save_to_vault(&c.cred_store);
+                        } else {
+                            *c.lab_proton_secrets.borrow_mut() = Some(effective_secrets.clone());
+                        }
+
+                        let mut materialized = Vec::with_capacity(results.len());
+                        for item in &results {
+                            if let Ok(prof) = materialize_proton_profile(
+                                &item.candidate,
+                                &effective_secrets,
+                                proto_pref,
+                                iran_filter_active,
+                                item.latency_ms,
+                                item.reachable_tcp_port,
+                                is_lab,
+                                &c.cred_store,
+                            ) {
+                                materialized.push(prof);
+                            }
+                        }
+
+                        let found_len = materialized.len();
+                        {
+                            let mut st = c.app_state.borrow_mut();
+                            if let Some(ref mut acc) = st.proton_account {
+                                if let Some(t) = updated_tier {
+                                    acc.max_tier = t;
+                                }
+                                if let Some(title) = updated_plan_title {
+                                    acc.plan_title = title;
+                                }
+                                acc.last_synced_unix = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .ok()
+                                    .map(|d| d.as_secs());
+                                acc.last_detected_country = detected_country;
+                                acc.last_ipv6_filtered_count = ipv6_removed;
+                            }
+                            if found_len > 0 {
+                                st.replace_proton_profiles(materialized);
+                            }
+                            st.save();
+                        }
+
+                        let toast_msg = if found_len > 0 {
+                            s.proton_scan_done_toast_fmt
+                                .replace("{n}", &found_len.to_string())
+                        } else {
+                            s.proton_scan_none_toast.to_string()
+                        };
+                        c.show_toast(&toast_msg);
+                        c.refresh_workspace_chrome();
+                        c.rebuild_sidebar();
+                        c.refresh_detail();
+                    }
+                    ScanEvent::Error(err) => {
+                        finished = true;
+                        *c.proton_scanning.borrow_mut() = false;
+                        *c.proton_scan_cancel.borrow_mut() = None;
+                        c.proton_scan_progress.set_visible(false);
+                        c.proton_scan_status_lbl.set_visible(false);
+                        c.update_proton_scan_button_visual(false);
+                        c.show_toast(&err);
+                    }
+                }
+            }
+            if finished {
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+    }
+
+    fn toggle_pin_profile(&self, profile_id: &str) {
+        let new_pinned = {
+            let mut st = self.app_state.borrow_mut();
+            let res = st.toggle_pin(profile_id);
+            st.save();
+            res
+        };
+        if let Some(pinned) = new_pinned {
+            let s = strings(self.app_state.borrow().lang);
+            self.show_toast(if pinned {
+                s.toast_pinned
+            } else {
+                s.toast_unpinned
+            });
+            self.rebuild_sidebar();
+            self.sync_tray();
+        }
+    }
+
+    fn reorder_profile_row(&self, from_vis: usize, to_vis: usize) {
+        let changed = {
+            let mut st = self.app_state.borrow_mut();
+            let ok = st.reorder_visible_profile(from_vis, to_vis);
+            if ok {
+                st.save();
+            }
+            ok
+        };
+        if changed {
+            self.rebuild_sidebar();
+            self.sync_tray();
+        }
     }
 
     fn show_toast(&self, msg: &str) {
@@ -1546,6 +2327,7 @@ impl WindowContext {
             self.log_buffer.set_text(s.no_logs);
         }
 
+        self.refresh_workspace_chrome();
         self.rebuild_sidebar();
         self.refresh_detail();
     }
@@ -1556,24 +2338,40 @@ impl WindowContext {
             self.sidebar_list.remove(&child);
         }
 
-        let st = self.app_state.borrow();
+        let (lang, visible, selected_id) = {
+            let st = self.app_state.borrow();
+            let vis: Vec<VpnProfile> = st.visible_profiles().into_iter().cloned().collect();
+            let sel = st
+                .selected_profile_id
+                .clone()
+                .filter(|id| vis.iter().any(|p| &p.id == id))
+                .or_else(|| vis.first().map(|p| p.id.clone()));
+            (st.lang, vis, sel)
+        };
+        let s = strings(lang);
         let active_id = self.active_profile_id.borrow().clone();
         let conn_state = *self.conn_state.borrow();
-        let selected_id = st
-            .selected_profile_id
-            .clone()
-            .or_else(|| st.profiles.first().map(|p| p.id.clone()));
 
         let mut selected_row_idx: Option<i32> = None;
 
-        for (i, p) in st.profiles.iter().enumerate() {
+        for (i, p) in visible.iter().enumerate() {
             let row = ListBoxRow::new();
-            let hbox = GtkBox::new(Orientation::Horizontal, 10);
+            if p.pinned {
+                row.add_css_class("velox-row-pinned");
+            }
+
+            let hbox = GtkBox::new(Orientation::Horizontal, 8);
             hbox.set_margin_top(6);
             hbox.set_margin_bottom(6);
-            hbox.set_margin_start(6);
-            hbox.set_margin_end(6);
+            hbox.set_margin_start(4);
+            hbox.set_margin_end(4);
             hbox.set_valign(Align::Center);
+
+            // Subtle drag handle grip icon
+            let drag_icon = Image::from_icon_name("list-drag-handle-symbolic");
+            drag_icon.add_css_class("velox-drag-handle");
+            drag_icon.set_tooltip_text(Some(s.drag_reorder_tooltip));
+            hbox.append(&drag_icon);
 
             // Status dot
             let dot = GtkBox::new(Orientation::Horizontal, 0);
@@ -1592,7 +2390,7 @@ impl WindowContext {
             }
             hbox.append(&dot);
 
-            // Title & filename
+            // Title & metadata row
             let v = GtkBox::new(Orientation::Vertical, 2);
             v.set_hexpand(true);
             let title = Label::new(Some(&p.name));
@@ -1605,33 +2403,158 @@ impl WindowContext {
                 VpnProtocol::WireGuard => p.protocol.short_badge(),
                 VpnProtocol::OpenVpn => p.proto.as_str(),
             };
-            let sub = Label::new(Some(&format!(
-                "\u{2066}{} · {}\u{2069}",
-                proto_tag, p.original_filename
-            )));
+            let sub_row = GtkBox::new(Orientation::Horizontal, 5);
+            let sub_text = if p.source == ProfileSource::Proton {
+                let load_part = p
+                    .load_pct
+                    .map(|l| format!(" · {l}%"))
+                    .unwrap_or_default();
+                format!("\u{2066}{proto_tag}{load_part}\u{2069}")
+            } else {
+                format!("\u{2066}{proto_tag} · {}\u{2069}", p.original_filename)
+            };
+            let sub = Label::new(Some(&sub_text));
             sub.set_halign(Align::Start);
             sub.set_xalign(0.0);
             sub.set_ellipsize(gtk4::pango::EllipsizeMode::End);
             sub.add_css_class("caption");
             sub.add_css_class("velox-muted");
+            sub_row.append(&sub);
+
+            if let Some(ms) = p.last_ping_ms {
+                let ping_lbl = Label::new(Some(&format!("\u{2066}{ms} ms\u{2069}")));
+                ping_lbl.add_css_class("velox-ping-pill");
+                ping_lbl.add_css_class("velox-mono");
+                if ms < 90 {
+                    ping_lbl.add_css_class("fast");
+                } else if ms < 170 {
+                    ping_lbl.add_css_class("mid");
+                } else {
+                    ping_lbl.add_css_class("slow");
+                }
+                sub_row.append(&ping_lbl);
+            }
 
             v.append(&title);
-            v.append(&sub);
+            v.append(&sub_row);
             hbox.append(&v);
 
-            // Credential icon
-            let icon_name = if !p.requires_auth {
-                "security-high-symbolic"
-            } else if p.has_saved_credentials {
-                "emblem-ok-symbolic"
+            // Credential badge (compact)
+            if p.source == ProfileSource::Default {
+                let icon_name = if !p.requires_auth {
+                    "security-high-symbolic"
+                } else if p.has_saved_credentials {
+                    "emblem-ok-symbolic"
+                } else {
+                    "dialog-password-symbolic"
+                };
+                let badge = Image::from_icon_name(icon_name);
+                badge.add_css_class("velox-muted");
+                hbox.append(&badge);
+            }
+
+            // Pin / Unpin button
+            let pin_btn = Button::from_icon_name("view-pin-symbolic");
+            pin_btn.add_css_class("flat");
+            pin_btn.add_css_class("velox-pin-btn");
+            if p.pinned {
+                pin_btn.add_css_class("pinned");
+                pin_btn.set_tooltip_text(Some(s.unpin_tooltip));
             } else {
-                "dialog-password-symbolic"
-            };
-            let badge = Image::from_icon_name(icon_name);
-            badge.add_css_class("velox-muted");
-            hbox.append(&badge);
+                pin_btn.set_tooltip_text(Some(s.pin_tooltip));
+            }
+            pin_btn.set_valign(Align::Center);
+            {
+                let c = self.clone();
+                let pid = p.id.clone();
+                pin_btn.connect_clicked(move |_| {
+                    c.toggle_pin_profile(&pid);
+                });
+            }
+            hbox.append(&pin_btn);
 
             row.set_child(Some(&hbox));
+
+            // Internal Drag-and-Drop Vertical Reordering using `i32` visible index.
+            // Using `i32` guarantees ZERO collision with the window's external file DropTarget
+            // (`FileList` / `gio::File` / `String`)!
+            let drag_source = DragSource::builder()
+                .actions(gdk::DragAction::MOVE)
+                .build();
+            let drag_idx = i as i32;
+            drag_source.connect_prepare(move |_, _, _| {
+                Some(gdk::ContentProvider::for_value(&drag_idx.to_value()))
+            });
+            {
+                let row_drag = row.clone();
+                drag_source.connect_drag_begin(move |src, _| {
+                    row_drag.add_css_class("velox-row-dragging");
+                    let paintable = gtk4::WidgetPaintable::new(Some(&row_drag));
+                    src.set_icon(Some(&paintable), 12, 12);
+                });
+            }
+            {
+                let row_end = row.clone();
+                drag_source.connect_drag_end(move |_, _, _| {
+                    row_end.remove_css_class("velox-row-dragging");
+                });
+            }
+            row.add_controller(drag_source);
+
+            let row_drop = DropTarget::builder()
+                .actions(gdk::DragAction::MOVE)
+                .build();
+            row_drop.set_types(&[i32::static_type()]);
+            {
+                let r_mot = row.clone();
+                row_drop.connect_motion(move |_, _, y| {
+                    let h = r_mot.height().max(1) as f64;
+                    if y < h / 2.0 {
+                        r_mot.add_css_class("velox-drop-above");
+                        r_mot.remove_css_class("velox-drop-below");
+                    } else {
+                        r_mot.add_css_class("velox-drop-below");
+                        r_mot.remove_css_class("velox-drop-above");
+                    }
+                    gdk::DragAction::MOVE
+                });
+            }
+            {
+                let r_leave = row.clone();
+                row_drop.connect_leave(move |_| {
+                    r_leave.remove_css_class("velox-drop-above");
+                    r_leave.remove_css_class("velox-drop-below");
+                });
+            }
+            {
+                let c = self.clone();
+                let r_drop = row.clone();
+                let target_idx = i;
+                row_drop.connect_drop(move |_, val, _, y| {
+                    r_drop.remove_css_class("velox-drop-above");
+                    r_drop.remove_css_class("velox-drop-below");
+                    if let Ok(from_i32) = val.get::<i32>() {
+                        if from_i32 >= 0 {
+                            let from = from_i32 as usize;
+                            let h = r_drop.height().max(1) as f64;
+                            let drop_below = y >= h / 2.0;
+                            let mut dest = if drop_below {
+                                target_idx + 1
+                            } else {
+                                target_idx
+                            };
+                            if from < dest {
+                                dest = dest.saturating_sub(1);
+                            }
+                            c.reorder_profile_row(from, dest);
+                            return true;
+                        }
+                    }
+                    false
+                });
+            }
+            row.add_controller(row_drop);
+
             self.sidebar_list.append(&row);
 
             if selected_id.as_deref() == Some(&p.id) {
@@ -1649,6 +2572,35 @@ impl WindowContext {
 
     fn refresh_detail(&self) {
         let Some(p) = self.selected_profile() else {
+            let (lang, ws, has_proton) = {
+                let st = self.app_state.borrow();
+                (st.lang, st.active_workspace, st.proton_account.is_some())
+            };
+            let s = strings(lang);
+            match ws {
+                ProfileSource::Default => {
+                    self.empty_status.set_icon_name(Some("network-vpn-symbolic"));
+                    self.empty_status.set_title(s.empty_title);
+                    self.empty_status.set_description(Some(s.empty_subtitle));
+                    self.empty_import_btn.set_label(s.import_ovpn);
+                }
+                ProfileSource::Proton if !has_proton => {
+                    self.empty_status
+                        .set_icon_name(Some("security-high-symbolic"));
+                    self.empty_status.set_title(s.proton_empty_title);
+                    self.empty_status
+                        .set_description(Some(s.proton_empty_subtitle));
+                    self.empty_import_btn.set_label(s.proton_connect_account_btn);
+                }
+                ProfileSource::Proton => {
+                    self.empty_status
+                        .set_icon_name(Some("view-refresh-symbolic"));
+                    self.empty_status.set_title(s.proton_no_servers_title);
+                    self.empty_status
+                        .set_description(Some(s.proton_no_servers_subtitle));
+                    self.empty_import_btn.set_label(s.proton_update_scan_btn);
+                }
+            }
             self.main_stack.set_visible_child_name("empty");
             self.particles.set_mode(ParticleMode::Idle);
             return;
@@ -1853,8 +2805,9 @@ impl WindowContext {
         };
 
         let profiles = st
-            .profiles
-            .iter()
+            .visible_profiles()
+            .into_iter()
+            .take(20)
             .map(|p| TrayProfileItem {
                 id: p.id.clone(),
                 name: p.name.clone(),
@@ -1959,8 +2912,20 @@ impl WindowContext {
                 self.on_connect_button_clicked();
             }
             TrayCommand::SelectAndConnect(profile_id) => {
-                self.app_state.borrow_mut().selected_profile_id = Some(profile_id);
-                self.app_state.borrow().save();
+                {
+                    let mut st = self.app_state.borrow_mut();
+                    if let Some(src) = st
+                        .profiles
+                        .iter()
+                        .find(|p| p.id == profile_id)
+                        .map(|p| p.source)
+                    {
+                        st.switch_workspace(src);
+                    }
+                    st.set_selected_profile(Some(profile_id));
+                    st.save();
+                }
+                self.refresh_workspace_chrome();
                 self.rebuild_sidebar();
                 self.refresh_detail();
                 self.on_connect_button_clicked();
@@ -2506,7 +3471,7 @@ impl WindowContext {
         {
             let mut st = self.app_state.borrow_mut();
             st.profiles.retain(|x| x.id != p.id);
-            st.selected_profile_id = st.profiles.first().map(|x| x.id.clone());
+            st.reconcile_selection();
             st.save();
         }
         let s = strings(self.app_state.borrow().lang);
@@ -2749,16 +3714,26 @@ impl WindowContext {
         let lang = self.app_state.borrow().lang;
         show_import_dialog(&self.window, lang, parsed, move |parsed_cfg, name, connect_now| {
             match import_parsed_profile(&parsed_cfg, Some(name)) {
-                Ok(new_prof) => {
+                Ok(mut new_prof) => {
+                    new_prof.source = ProfileSource::Default;
                     let new_id = new_prof.id.clone();
                     {
                         let mut st = c.app_state.borrow_mut();
-                        st.profiles.insert(0, new_prof);
-                        st.selected_profile_id = Some(new_id);
+                        st.switch_workspace(ProfileSource::Default);
+                        // Insert right after pinned Default items (so pins remain locked at top!)
+                        let insert_pos = st
+                            .profiles
+                            .iter()
+                            .take_while(|p| p.source == ProfileSource::Default && p.pinned)
+                            .count();
+                        st.profiles.insert(insert_pos, new_prof);
+                        st.normalize_workspace_order();
+                        st.set_selected_profile(Some(new_id));
                         st.save();
                     }
                     let s = strings(c.app_state.borrow().lang);
                     c.show_toast(s.toast_imported);
+                    c.refresh_workspace_chrome();
                     c.rebuild_sidebar();
                     c.refresh_detail();
                     if connect_now {
@@ -2866,15 +3841,19 @@ Endpoint = jp-tyo02.velox-wg.net:51820\n";
                     }
                 };
                 new_prof.is_simulated = true;
+                new_prof.source = ProfileSource::Default;
                 let new_id = new_prof.id.clone();
                 {
                     let mut st = c.app_state.borrow_mut();
+                    st.switch_workspace(ProfileSource::Default);
                     st.profiles.insert(0, new_prof);
-                    st.selected_profile_id = Some(new_id);
+                    st.normalize_workspace_order();
+                    st.set_selected_profile(Some(new_id));
                     st.save();
                 }
                 let s = strings(c.app_state.borrow().lang);
                 c.show_toast(s.toast_imported);
+                c.refresh_workspace_chrome();
                 c.rebuild_sidebar();
                 c.refresh_detail();
                 if connect_now {

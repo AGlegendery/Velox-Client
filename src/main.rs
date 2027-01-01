@@ -1,4 +1,5 @@
 mod i18n;
+mod proton;
 mod storage;
 mod system;
 mod ui;

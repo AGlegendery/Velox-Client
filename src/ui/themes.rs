@@ -718,6 +718,155 @@ banner.velox-update-banner button {{
 banner.velox-update-banner button:hover {{
     background-color: alpha({connected}, 0.30);
 }}
+
+/* Workspace dropdown button in sidebar top-left */
+.velox-ws-btn {{
+    border-radius: 10px;
+    padding: 4px 10px;
+    font-weight: 700;
+    font-size: 13.5px;
+    background-color: transparent;
+    color: {fg};
+    border: 1px solid transparent;
+    transition: background-color 140ms ease, border-color 140ms ease;
+}}
+
+.velox-ws-btn:hover,
+.velox-ws-btn:checked {{
+    background-color: {row_hover};
+    border-color: {border};
+}}
+
+.velox-ws-btn.proton-active {{
+    background-color: alpha({accent}, 0.16);
+    border-color: alpha({accent}, 0.42);
+}}
+
+.velox-ws-popover-btn {{
+    border-radius: 10px;
+    padding: 8px 10px;
+    background-color: transparent;
+    color: {fg};
+}}
+
+.velox-ws-popover-btn:hover {{
+    background-color: {row_hover};
+}}
+
+.velox-ws-popover-btn.active {{
+    background-color: alpha({accent}, 0.16);
+}}
+
+.velox-ws-count {{
+    border-radius: 999px;
+    padding: 1px 7px;
+    font-size: 11px;
+    font-weight: 700;
+    background-color: alpha({fg}, 0.10);
+    color: {muted_fg};
+}}
+
+/* Proton workspace header control card */
+.velox-proton-panel {{
+    border-radius: 14px;
+    padding: 10px 11px;
+    margin: 6px 10px 2px 10px;
+    background-color: {card_bg};
+    border: 1px solid alpha({accent}, 0.30);
+}}
+
+.velox-proton-badge {{
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 10.5px;
+    font-weight: 700;
+    background-color: alpha({accent}, 0.20);
+    color: {accent};
+}}
+
+.velox-proton-badge.iran {{
+    background-color: {warn_solid_bg};
+    color: {warn_fg};
+    border: 1px solid {warn_border};
+}}
+
+.velox-proton-progress trough {{
+    min-height: 6px;
+    border-radius: 999px;
+    background-color: alpha({fg}, 0.10);
+}}
+
+.velox-proton-progress progress {{
+    min-height: 6px;
+    border-radius: 999px;
+    background-color: {accent};
+}}
+
+/* Sidebar Pin button + Drag-to-Reorder visuals */
+.velox-sidebar list.navigation-sidebar row.velox-row-pinned {{
+    background-color: alpha({accent}, 0.07);
+    border-left: 3px solid alpha({accent}, 0.72);
+}}
+
+.velox-sidebar list.navigation-sidebar row.velox-row-dragging {{
+    opacity: 0.42;
+}}
+
+.velox-sidebar list.navigation-sidebar row.velox-drop-above {{
+    border-top: 2px solid {accent};
+}}
+
+.velox-sidebar list.navigation-sidebar row.velox-drop-below {{
+    border-bottom: 2px solid {accent};
+}}
+
+.velox-pin-btn {{
+    min-width: 24px;
+    min-height: 24px;
+    padding: 2px;
+    border-radius: 999px;
+    color: alpha({muted_fg}, 0.52);
+    background-color: transparent;
+    transition: all 140ms ease;
+}}
+
+.velox-pin-btn:hover {{
+    color: {fg};
+    background-color: alpha({fg}, 0.10);
+}}
+
+.velox-pin-btn.pinned {{
+    color: {accent};
+    background-color: alpha({accent}, 0.18);
+}}
+
+.velox-drag-handle {{
+    color: alpha({muted_fg}, 0.40);
+}}
+
+.velox-ping-pill {{
+    border-radius: 999px;
+    padding: 1px 6px;
+    font-size: 10.5px;
+    font-weight: 700;
+    background-color: alpha({fg}, 0.08);
+    color: {muted_fg};
+}}
+
+.velox-ping-pill.fast {{
+    background-color: {ok_pill_bg};
+    color: {connected};
+}}
+
+.velox-ping-pill.mid {{
+    background-color: {warn_solid_bg};
+    color: {warn_fg};
+}}
+
+.velox-ping-pill.slow {{
+    background-color: {err_solid_bg};
+    color: {err_fg};
+}}
 "#,
         window_bg = t.window_bg,
         sidebar_bg = t.sidebar_bg,

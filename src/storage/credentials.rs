@@ -60,6 +60,21 @@ impl CredentialStore {
         let _ = self.delete_fallback(profile_id);
     }
 
+    /// Stores an arbitrary sensitive JSON blob (e.g., ProtonVPN OAuth tokens & WireGuard private key)
+    /// inside the same Linux Secret Service keyring / `0600` machine-bound vault.
+    pub fn save_secret_blob(&self, key: &str, secret_json: &str) -> Result<(), String> {
+        let wrapped = SavedCredentials {
+            username: "__blob__".to_string(),
+            password: secret_json.to_string(),
+        };
+        self.save(key, &wrapped)
+    }
+
+    /// Loads an arbitrary sensitive JSON blob stored via `save_secret_blob`.
+    pub fn load_secret_blob(&self, key: &str) -> Option<String> {
+        self.load(key).map(|c| c.password)
+    }
+
     fn read_fallback_map(&self) -> HashMap<String, SavedCredentials> {
         let Ok(bytes) = fs::read(&self.fallback_path) else {
             return HashMap::new();

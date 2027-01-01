@@ -4,6 +4,7 @@ pub mod dns;
 pub mod engine;
 pub mod killswitch;
 pub mod lab;
+pub mod scanner;
 pub mod wireguard;
 
 use std::path::Path;

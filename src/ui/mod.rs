@@ -3,6 +3,7 @@ pub mod bypass_dialog;
 pub mod deps_dialog;
 pub mod import_dialog;
 pub mod particles;
+pub mod proton_wizard;
 pub mod theme_dialog;
 pub mod themes;
 pub mod tray;

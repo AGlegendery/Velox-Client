@@ -2,7 +2,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use crate::storage::state::{profiles_dir, VpnProfile, VpnProtocol};
+use crate::storage::state::{profiles_dir, ProfileSource, VpnProfile, VpnProtocol};
 
 #[derive(Debug, Clone)]
 pub struct ParsedConfig {
@@ -590,6 +590,8 @@ pub fn import_parsed_profile(
         id,
         name,
         protocol: parsed.protocol,
+        source: ProfileSource::Default,
+        pinned: false,
         original_filename: parsed.original_filename.clone(),
         config_path,
         server_host: parsed.server_host.clone(),
@@ -601,6 +603,10 @@ pub fn import_parsed_profile(
         saved_username_hint: None,
         compat_notes: parsed.compat_notes.clone(),
         is_simulated: false,
+        country_code: None,
+        last_ping_ms: None,
+        load_pct: None,
+        proton_server_key: None,
     })
 }
 
