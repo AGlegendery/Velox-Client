@@ -66,6 +66,8 @@ pub struct AppState {
     pub auto_connect_on_startup: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    #[serde(default)]
+    pub bypass_apps: Vec<String>,
     /// Exact user requirement:
     /// - Starts `true` (checked by default) on first run.
     /// - If the user unchecks it, persists as `false` so next prompt stays unchecked.
@@ -91,6 +93,7 @@ impl Default for AppState {
             autostart_enabled: false,
             auto_connect_on_startup: false,
             auto_check_updates: true,
+            bypass_apps: Vec::new(),
             save_credentials_default: true,
         }
     }

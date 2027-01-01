@@ -68,6 +68,13 @@ case "$SUBCMD" in
     reset-killswitch)
         if command -v nft >/dev/null 2>&1; then
             nft delete table inet velox_killswitch 2>/dev/null || true
+            nft delete table inet velox_bypass 2>/dev/null || true
+        fi
+        if command -v ip >/dev/null 2>&1; then
+            ip -4 rule del fwmark 0x51830 lookup 51830 2>/dev/null || true
+            ip -4 route flush table 51830 2>/dev/null || true
+            ip -6 rule del fwmark 0x51830 lookup 51830 2>/dev/null || true
+            ip -6 route flush table 51830 2>/dev/null || true
         fi
         if command -v iptables >/dev/null 2>&1; then
             iptables -D OUTPUT -j VELOX_KS 2>/dev/null || true

@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 
 use crate::storage::state::VpnProfile;
 use crate::system::polkit;
-use crate::vpn::{ConnectionState, LogLevel, VpnEvent};
+use crate::vpn::bypass::{
+    current_uid, render_bypass_bash_helpers, sanitize_bypass_list, BYPASS_FWMARK,
+};
+use crate::vpn::{wait_for_tunnel_interfaces_cleared, ConnectionState, LogLevel, VpnEvent};
 
 const WG_IFACE: &str = "velox0";
 
@@ -37,9 +40,17 @@ impl RealWireGuardEngine {
         }
     }
 
-    pub fn connect(&mut self, profile: VpnProfile, dns_guard: bool, kill_switch: bool) {
+    pub fn connect(
+        &mut self,
+        profile: VpnProfile,
+        dns_guard: bool,
+        kill_switch: bool,
+        bypass_apps: Vec<String>,
+        prev_teardowns: Vec<thread::JoinHandle<()>>,
+    ) {
         self.disconnect(false);
-        let prev_teardown = self.pending_teardown.take();
+        let prev_own = self.pending_teardown.take();
+        let has_barrier = prev_own.is_some() || !prev_teardowns.is_empty();
 
         let stop = Arc::new(AtomicBool::new(false));
         self.stop_flag = stop.clone();
@@ -50,8 +61,20 @@ impl RealWireGuardEngine {
         let child_slot = self.active_child.clone();
 
         thread::spawn(move || {
-            if let Some(h) = prev_teardown {
+            for h in prev_teardowns {
                 let _ = h.join();
+            }
+            if let Some(h) = prev_own {
+                let _ = h.join();
+            }
+            if has_barrier {
+                wait_for_tunnel_interfaces_cleared(&stop, Duration::from_millis(1800));
+                for _ in 0..5 {
+                    if stop.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(40));
+                }
             }
             if stop.load(Ordering::SeqCst) {
                 return;
@@ -60,12 +83,17 @@ impl RealWireGuardEngine {
                 profile,
                 dns_guard,
                 kill_switch,
+                bypass_apps,
                 stop,
                 tx,
                 stdin_slot,
                 child_slot,
             );
         });
+    }
+
+    pub fn take_teardown_handle(&mut self) -> Option<thread::JoinHandle<()>> {
+        self.pending_teardown.take()
     }
 
     /// Non-blocking disconnect (<0.2ms on GTK main thread!).
@@ -198,6 +226,7 @@ fn run_wireguard_session(
     profile: VpnProfile,
     dns_guard: bool,
     kill_switch: bool,
+    bypass_apps: Vec<String>,
     stop: Arc<AtomicBool>,
     tx: Sender<VpnEvent>,
     stdin_slot: Arc<Mutex<Option<ChildStdin>>>,
@@ -256,12 +285,22 @@ fn run_wireguard_session(
     }
     let _ = fs::set_permissions(&wg_conf_path, fs::Permissions::from_mode(0o600));
 
+    let clean_bypass = sanitize_bypass_list(&bypass_apps);
+    if !clean_bypass.is_empty() {
+        emit_log(
+            LogLevel::Info,
+            format!("Bypass Apps enabled for: {}", clean_bypass.join(", ")),
+        );
+    }
+
     let runner_script = match write_wg_session_script(
         &rt_dir,
         &wg_conf_path,
         &meta,
         dns_guard,
         kill_switch,
+        &clean_bypass,
+        current_uid(),
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -569,6 +608,8 @@ fn write_wg_session_script(
     meta: &WgRuntimeMeta,
     dns_guard: bool,
     kill_switch: bool,
+    bypass_apps: &[String],
+    caller_uid: u32,
 ) -> Result<PathBuf, String> {
     let script_path = rt_dir.join("velox-wg-session.sh");
 
@@ -587,6 +628,8 @@ fn write_wg_session_script(
     let local_ip = meta.local_ip.as_deref().unwrap_or("");
     let dns_flag = if dns_guard { "1" } else { "0" };
     let ks_flag = if kill_switch { "1" } else { "0" };
+    let bypass_flag = if bypass_apps.is_empty() { "0" } else { "1" };
+    let bypass_helpers = render_bypass_bash_helpers(bypass_apps, caller_uid);
     let conf_quoted = shell_quote(&wg_conf_path.to_string_lossy());
 
     let script = format!(
@@ -599,10 +642,12 @@ BACKUP="/tmp/velox-vpn-resolv-${{IFACE}}.bak"
 NFT_TABLE="velox_killswitch"
 VELOX_DNS_GUARD="{dns_flag}"
 VELOX_KILL_SWITCH="{ks_flag}"
+VELOX_BYPASS_ENABLED="{bypass_flag}"
 LOCAL_IP={local_ip_q}
 DNS_SERVERS=({dns_servers_sh})
 DNS_DOMAINS=({dns_domains_sh})
 TUNNEL_UP="0"
+{bypass_helpers}
 
 apply_dns() {{
     if (( ${{#DNS_SERVERS[@]}} == 0 )); then
@@ -673,6 +718,7 @@ table inet $NFT_TABLE {{
         oifname "wg*" accept
         oifname "tun*" accept
         ct state established,related accept
+        meta mark {BYPASS_FWMARK} accept
         $EP_RULE
         ip daddr {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 }} accept
         ip6 daddr {{ fe80::/10, fc00::/7 }} accept
@@ -685,6 +731,7 @@ EOF
         iptables -A VELOX_KS -o lo -j ACCEPT
         iptables -A VELOX_KS -o "$IFACE" -j ACCEPT
         iptables -A VELOX_KS -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+        iptables -A VELOX_KS -m mark --mark {BYPASS_FWMARK} -j ACCEPT
         if [[ -n "$REMOTE_IP" && "$REMOTE_IP" != *:* && -n "$REMOTE_PORT" ]]; then
             iptables -A VELOX_KS -d "$REMOTE_IP" -p udp --dport "$REMOTE_PORT" -j ACCEPT
         fi
@@ -709,6 +756,9 @@ disarm_killswitch() {{
 
 cleanup() {{
     set +e
+    if [[ "$VELOX_BYPASS_ENABLED" == "1" ]]; then
+        teardown_bypass || true
+    fi
     if [[ "$VELOX_KILL_SWITCH" == "1" ]]; then
         disarm_killswitch
     fi
@@ -743,6 +793,11 @@ if [[ "$VELOX_KILL_SWITCH" == "1" ]]; then
     echo "VELOX_WG:LOG:Firewall Kill Switch armed for $IFACE"
 fi
 
+if [[ "$VELOX_BYPASS_ENABLED" == "1" ]]; then
+    setup_bypass || true
+    echo "VELOX_WG:LOG:Bypass Apps split-tunneling active for $IFACE"
+fi
+
 if [[ -z "$LOCAL_IP" ]]; then
     LOCAL_IP="$(ip -o -4 addr show dev "$IFACE" 2>/dev/null | awk 'NR==1 {{split($4,a,"/"); print a[1]}}' || true)"
 fi
@@ -751,6 +806,7 @@ EP_SHOWN="$(wg show "$IFACE" endpoints 2>/dev/null | awk 'NR==1 {{print $2}}' ||
 echo "VELOX_WG:UP:${{LOCAL_IP}}:${{EP_SHOWN}}"
 
 # Stream kernel WireGuard telemetry every 1s; wake up immediately on DISCONNECT or stdin EOF
+LOOP_TICK=0
 while true; do
     if read -r -t 1 CMD; then
         if [[ "$CMD" == "DISCONNECT" ]]; then
@@ -762,6 +818,11 @@ while true; do
         if (( RC <= 128 )); then
             break
         fi
+    fi
+
+    LOOP_TICK=$((LOOP_TICK + 1))
+    if [[ "$VELOX_BYPASS_ENABLED" == "1" ]] && (( LOOP_TICK % 2 == 0 )); then
+        sync_bypass_pids || true
     fi
 
     STATS="$(wg show "$IFACE" dump 2>/dev/null | awk 'NR>1 {{ if ($5+0 > hs) hs=$5+0; rx+=$6+0; tx+=$7+0 }} END {{ printf "%d:%d:%d", hs+0, rx+0, tx+0 }}' || true)"

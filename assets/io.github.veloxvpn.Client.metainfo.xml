@@ -20,6 +20,11 @@
   <url type="homepage">https://github.com/AGlegendery/Velox-Client</url>
   <url type="bugtracker">https://github.com/AGlegendery/Velox-Client/issues</url>
   <releases>
+    <release version="0.3.2" date="2027-01-01">
+      <description>
+        <p>Fixed Wayland/X11 Drag &amp; Drop (Capture phase, multi-MIME) and Clipboard Paste (FileList/URI-list, wl-paste/xclip fallback, manual paste dialog, Ctrl+V), fixed instant config switching across OpenVPN and WireGuard via a unified teardown barrier, and added safe cgroup v2 + nftables Bypass Apps (Split Tunneling).</p>
+      </description>
+    </release>
     <release version="0.3.1" date="2026-12-28">
       <description>
         <p>Added 1-click Passwordless VPN Connect via a locked-down Polkit helper (/usr/local/libexec/velox-vpn-helper) so switching or connecting OpenVPN and WireGuard servers never repeats sudo prompts.</p>

@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 use crate::storage::credentials::SavedCredentials;
 use crate::storage::state::VpnProfile;
 use crate::system::polkit;
+use crate::vpn::bypass::{current_uid, sanitize_bypass_list};
 use crate::vpn::dns::ensure_net_helper_script;
-use crate::vpn::{ConnectionState, LogLevel, VpnEvent};
+use crate::vpn::{wait_for_tunnel_interfaces_cleared, ConnectionState, LogLevel, VpnEvent};
 
 static SUPPORTS_DISABLE_DCO: OnceLock<bool> = OnceLock::new();
 
@@ -54,11 +55,15 @@ impl RealOpenVpnEngine {
         dns_guard: bool,
         kill_switch: bool,
         auto_reconnect: bool,
+        bypass_apps: Vec<String>,
+        prev_teardowns: Vec<thread::JoinHandle<()>>,
     ) {
-        // Trigger non-blocking teardown of any previous session; wait for it INSIDE the
-        // new background connect thread so the GTK main thread never stalls!
+        // Trigger non-blocking teardown of any previous session; wait for BOTH own and
+        // cross-engine teardowns + kernel interface disappearance INSIDE the new background
+        // connect thread so instant switching works reliably without freezing the GTK UI!
         self.disconnect(false);
-        let prev_teardown = self.pending_teardown.take();
+        let prev_own = self.pending_teardown.take();
+        let has_barrier = prev_own.is_some() || !prev_teardowns.is_empty();
 
         let stop = Arc::new(AtomicBool::new(false));
         self.stop_flag = stop.clone();
@@ -69,8 +74,20 @@ impl RealOpenVpnEngine {
         let mgmt_slot = self.active_mgmt_stream.clone();
 
         thread::spawn(move || {
-            if let Some(handle) = prev_teardown {
+            for handle in prev_teardowns {
                 let _ = handle.join();
+            }
+            if let Some(handle) = prev_own {
+                let _ = handle.join();
+            }
+            if has_barrier {
+                wait_for_tunnel_interfaces_cleared(&stop, Duration::from_millis(1800));
+                for _ in 0..5 {
+                    if stop.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(40));
+                }
             }
             if stop.load(Ordering::SeqCst) {
                 return;
@@ -81,12 +98,17 @@ impl RealOpenVpnEngine {
                 dns_guard,
                 kill_switch,
                 auto_reconnect,
+                bypass_apps,
                 stop,
                 tx,
                 child_slot,
                 mgmt_slot,
             );
         });
+    }
+
+    pub fn take_teardown_handle(&mut self) -> Option<thread::JoinHandle<()>> {
+        self.pending_teardown.take()
     }
 
     /// Non-blocking disconnect for interactive UI clicks (<0.2ms on the GTK main thread!).
@@ -297,6 +319,7 @@ fn run_openvpn_session(
     dns_guard: bool,
     kill_switch: bool,
     auto_reconnect: bool,
+    bypass_apps: Vec<String>,
     stop: Arc<AtomicBool>,
     tx: Sender<VpnEvent>,
     child_slot: Arc<Mutex<Option<Child>>>,
@@ -360,8 +383,22 @@ fn run_openvpn_session(
     }
     let _pass_guard = TempFileGuard(pass_file.clone());
 
-    let net_script = if dns_guard || kill_switch {
-        ensure_net_helper_script(&rt_dir, dns_guard, kill_switch).ok()
+    let clean_bypass = sanitize_bypass_list(&bypass_apps);
+    let net_script = if dns_guard || kill_switch || !clean_bypass.is_empty() {
+        if !clean_bypass.is_empty() {
+            emit_log(
+                LogLevel::Info,
+                format!("Bypass Apps enabled for: {}", clean_bypass.join(", ")),
+            );
+        }
+        ensure_net_helper_script(
+            &rt_dir,
+            dns_guard,
+            kill_switch,
+            &clean_bypass,
+            current_uid(),
+        )
+        .ok()
     } else {
         None
     };

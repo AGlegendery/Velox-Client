@@ -600,10 +600,12 @@ list.boxed-list > row {{
     transition: all 140ms ease;
 }}
 
-.velox-drop-box:hover {{
+.velox-drop-box:hover,
+.velox-drop-box.velox-drop-active {{
     border-color: {accent};
     color: {fg};
-    background-color: alpha({accent}, 0.09);
+    background-color: alpha({accent}, 0.14);
+    box-shadow: 0 0 0 2px alpha({accent}, 0.25);
 }}
 
 .velox-dot {{

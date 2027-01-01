@@ -99,6 +99,7 @@ fn main() {
     }
 
     app.set_accels_for_action("win.quit", &["<Control>q"]);
+    app.set_accels_for_action("win.paste-config", &["<Control>v"]);
 
     let window_slot: Rc<RefCell<Option<adw::ApplicationWindow>>> = Rc::new(RefCell::new(None));
 

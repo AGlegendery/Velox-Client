@@ -2,10 +2,13 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
+use crate::vpn::bypass::{render_bypass_bash_helpers, sanitize_bypass_list, BYPASS_FWMARK};
+
 /// Writes a self-contained cross-distro OpenVPN `--up`/`--down` network helper script
-/// handling BOTH:
+/// handling:
 /// 1. DNS Leak Protection (`resolvectl` / `resolvconf` / safe `/etc/resolv.conf` backup & restore)
 /// 2. Firewall Kill Switch (`nftables` `table inet velox_killswitch` with `iptables` fallback)
+/// 3. Safe Per-App Bypass (`cgroup v2` + `nftables` `table inet velox_bypass` + table `51830`)
 ///
 /// Running inside OpenVPN's elevated lifecycle guarantees zero extra `pkexec` prompts
 /// and automatic teardown when the tunnel exits.
@@ -13,9 +16,16 @@ pub fn ensure_net_helper_script(
     runtime_dir: &PathBuf,
     enable_dns_guard: bool,
     enable_kill_switch: bool,
+    bypass_apps: &[String],
+    caller_uid: u32,
 ) -> Result<PathBuf, String> {
     fs::create_dir_all(runtime_dir).map_err(|e| format!("Failed creating runtime dir: {e}"))?;
     let script_path = runtime_dir.join("velox-net-helper.sh");
+
+    let clean_bypass = sanitize_bypass_list(bypass_apps);
+    let has_bypass = !clean_bypass.is_empty();
+    let bypass_flag = if has_bypass { "1" } else { "0" };
+    let bypass_helpers = render_bypass_bash_helpers(&clean_bypass, caller_uid);
 
     let dns_flag = if enable_dns_guard { "1" } else { "0" };
     let ks_flag = if enable_kill_switch { "1" } else { "0" };
@@ -29,7 +39,9 @@ IFACE="${{dev:-tun0}}"
 BACKUP="/tmp/velox-vpn-resolv-${{IFACE}}.bak"
 VELOX_DNS_GUARD="{dns_flag}"
 VELOX_KILL_SWITCH="{ks_flag}"
+VELOX_BYPASS_ENABLED="{bypass_flag}"
 NFT_TABLE="velox_killswitch"
+{bypass_helpers}
 
 apply_dns() {{
     local DNS_SERVERS=()
@@ -119,6 +131,7 @@ table inet $NFT_TABLE {{
         oifname "tun*" accept
         oifname "tap*" accept
         ct state established,related accept
+        meta mark {BYPASS_FWMARK} accept
         $EP_RULE
         ip daddr {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 }} accept
         ip6 daddr {{ fe80::/10, fc00::/7 }} accept
@@ -131,6 +144,7 @@ EOF
         iptables -A VELOX_KS -o lo -j ACCEPT
         iptables -A VELOX_KS -o "$IFACE" -j ACCEPT
         iptables -A VELOX_KS -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+        iptables -A VELOX_KS -m mark --mark {BYPASS_FWMARK} -j ACCEPT
         if [[ -n "$REMOTE_IP" && "$REMOTE_IP" != *:* ]]; then
             if [[ -n "$REMOTE_PORT" ]]; then
                 iptables -A VELOX_KS -d "$REMOTE_IP" -p "$PROTO" --dport "$REMOTE_PORT" -j ACCEPT
@@ -166,6 +180,21 @@ if [[ "$VELOX_KILL_SWITCH" == "1" ]]; then
         arm_killswitch
     else
         disarm_killswitch
+    fi
+fi
+
+if [[ "$VELOX_BYPASS_ENABLED" == "1" ]]; then
+    if [[ "$ACTION" == "up" ]]; then
+        setup_bypass || true
+        (
+            while nft list table inet "$VELOX_BYPASS_NFT" >/dev/null 2>&1; do
+                sleep 2
+                sync_bypass_pids || true
+            done
+        ) </dev/null >/dev/null 2>&1 &
+        echo "$!" > "$VELOX_BYPASS_WATCH_PID" 2>/dev/null || true
+    else
+        teardown_bypass || true
     fi
 fi
 "##

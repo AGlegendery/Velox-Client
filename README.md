@@ -88,6 +88,8 @@ Inside the enchanted Adwaita Hero Card, a subtle hardware-composited **60fps Cai
 - **Native Kernel WireGuard (`.conf`) Support**: Drag & drop `.conf` files or **paste WireGuard/OpenVPN configs directly from clipboard**! Runs via a single `pkexec` kernel session with real-time `wg show` telemetry, managed DNS Guard (never crashes on missing `resolvconf`!), `nftables` Kill Switch, strict `0600` private-key storage, and 1-click `wireguard-tools` auto-installer if missing.
 - **Single-Instance & Automatic Desktop Entry**: Enforces strict single-instance execution via D-Bus (`io.github.veloxvpn.Client`) so re-launching brings your running or tray-minimized window right to front without conflicting tunnels; on first run, automatically installs `~/.local/share/applications/velox-vpn.desktop` and its vector app icon with zero sudo required.
 - **1-Click Passwordless VPN Connect (Polkit)**: Optional toggle under *Credentials & Protection* installs a locked-down `/usr/local/libexec/velox-vpn-helper` + Polkit rule with a single admin prompt so connecting, switching OpenVPN/WireGuard servers, or resetting Kill Switch never asks for your sudo password again.
+- **Safe Bypass Apps (Split Tunneling)**: Pick installed apps (or custom binaries) to bypass the VPN tunnel directly via isolated **`cgroup v2` (`velox_bypass.slice`) + fail-open `nftables` (`inet velox_bypass`) + routing table `51830`** — never alters your `main` routing table, excludes critical system/VPN processes, works cleanly with Kill Switch, and cleans up automatically on disconnect.
+- **Bulletproof Drag & Drop + Clipboard Paste (`Ctrl+V`)**: Capture-phase multi-MIME file/text Drag & Drop (`COPY|MOVE|LINK`), FileList/URI-list/`wl-paste`/`xclip` clipboard fallback, and a manual multi-line Paste dialog.
 
 ### 5. Enchanted Adwaita Native + 6 Live Themes + English & فارسی (RTL)
 Open the **2×3 Live Appearance & Themes Gallery** to preview and switch palettes instantaneously without restarting:
@@ -142,12 +144,12 @@ Instant **English / فارسی (RTL)** toggle in the headerbar with native Pango
 
 ## Installation
 
-### Option 1: Prebuilt Debian / Ubuntu `.deb` Package (`v0.3.1`)
+### Option 1: Prebuilt Debian / Ubuntu `.deb` Package (`v0.3.2`)
 
-Download `velox-vpn_0.3.1_amd64.deb` from [GitHub Releases](https://github.com/AGlegendery/Velox-Client/releases/latest) and install with one command:
+Download `velox-vpn_0.3.2_amd64.deb` from [GitHub Releases](https://github.com/AGlegendery/Velox-Client/releases/latest) and install with one command:
 
 ```bash
-sudo apt install ./velox-vpn_0.3.1_amd64.deb
+sudo apt install ./velox-vpn_0.3.2_amd64.deb
 ```
 
 ### Option 2: Arch Linux (`PKGBUILD` / AUR)
@@ -158,12 +160,12 @@ cd Velox-Client/packaging/aur
 makepkg -si
 ```
 
-### Option 3: Prebuilt Universal Linux `x86_64` Tarball (`v0.3.1`)
+### Option 3: Prebuilt Universal Linux `x86_64` Tarball (`v0.3.2`)
 
-Grab `velox-vpn-v0.3.1-linux-x86_64.tar.gz` from [GitHub Releases](https://github.com/AGlegendery/Velox-Client/releases/latest):
+Grab `velox-vpn-v0.3.2-linux-x86_64.tar.gz` from [GitHub Releases](https://github.com/AGlegendery/Velox-Client/releases/latest):
 
 ```bash
-tar -xzf velox-vpn-v0.3.1-linux-x86_64.tar.gz
+tar -xzf velox-vpn-v0.3.2-linux-x86_64.tar.gz
 sudo install -Dm755 velox-vpn /usr/local/bin/velox-vpn
 sudo install -Dm644 velox-vpn.desktop /usr/share/applications/velox-vpn.desktop
 sudo install -Dm644 io.github.veloxvpn.policy /usr/share/polkit-1/actions/io.github.veloxvpn.policy
@@ -216,15 +218,18 @@ src/
 ├── main.rs                  # GTK4/Libadwaita bootstrap & CLI flags (--lab, --minimized, --disable-killswitch)
 ├── i18n.rs                  # Bilingual English & Persian (RTL) strings + Pango markup escaping
 ├── system/
+│   ├── apps.rs              # XDG .desktop app discovery & protected-system-binary blocklist
 │   ├── autostart.rs         # Cross-distro XDG Autostart (~/.config/autostart/velox-vpn.desktop)
 │   ├── deps.rs              # Cross-distro missing-OpenVPN detector & pkexec 1-click installer
 │   ├── desktop_entry.rs     # First-run XDG .desktop launcher & scalable SVG icon auto-installer
+│   ├── polkit.rs            # Locked-down Polkit helper & passwordless connect manager
 │   └── updater.rs           # GitHub Releases auto-updater with SHA-256 verification & atomic swap
 ├── storage/
 │   ├── state.rs             # Profiles, Kill Switch, tray/autostart & stateful save_credentials_default
 │   └── credentials.rs       # Linux Secret Service (secret-tool) + 0600 machine-bound fallback vault
 ├── vpn/
-│   ├── config.rs            # .ovpn parser, external cert copier & Windows → Linux sanitizer
+│   ├── bypass.rs            # Fail-open cgroup v2 + nftables Bypass Apps (table 51830) generator
+│   ├── config.rs            # .ovpn/.conf parser, external cert copier & Windows → Linux sanitizer
 │   ├── dns.rs               # Unified --up/--down helper (resolvectl/resolvconf DNS + nftables Kill Switch)
 │   ├── killswitch.rs        # nftables inet velox_killswitch generator & emergency cleanup
 │   ├── engine.rs            # Native OpenVPN management-socket engine, AUTH_FAILED guard & health monitor
@@ -237,6 +242,7 @@ src/
     ├── themes.rs            # 6 Libadwaita 1.6+ / 1.10 CSS palettes + particle color palettes
     ├── theme_dialog.rs      # 2×3 live Cairo preview Theme Gallery dialog
     ├── auth_dialog.rs       # Smart Credential Prompt dialog with stateful checkbox
+    ├── bypass_dialog.rs     # Searchable Bypass Apps (Split Tunneling) picker dialog
     ├── deps_dialog.rs       # Missing-OpenVPN guidance & 1-click live auto-installer dialog
     ├── update_dialog.rs     # Native Software Update dialog with live progress & 1-click restart
     └── import_dialog.rs     # Zero-friction .ovpn preview & compatibility report dialog

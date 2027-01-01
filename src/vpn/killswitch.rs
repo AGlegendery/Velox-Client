@@ -47,6 +47,7 @@ pub fn render_nft_ruleset(
          \x20       oifname \"tun*\" accept\n\
          \x20       oifname \"tap*\" accept\n\
          \x20       ct state established,related accept\n\
+         \x20       meta mark 0x51830 accept\n\
          {endpoint_rule}\
          \x20       ip daddr {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 }} accept\n\
          \x20       ip6 daddr {{ fe80::/10, fc00::/7 }} accept\n\
@@ -71,6 +72,13 @@ pub fn emergency_disable_killswitch() -> Result<(), String> {
     let script = format!(
         "if command -v {nft_bin} >/dev/null 2>&1; then \
             {nft_bin} delete table inet {NFT_TABLE_NAME} 2>/dev/null || true; \
+            {nft_bin} delete table inet velox_bypass 2>/dev/null || true; \
+         fi; \
+         if command -v ip >/dev/null 2>&1; then \
+            ip -4 rule del fwmark 0x51830 lookup 51830 2>/dev/null || true; \
+            ip -4 route flush table 51830 2>/dev/null || true; \
+            ip -6 rule del fwmark 0x51830 lookup 51830 2>/dev/null || true; \
+            ip -6 route flush table 51830 2>/dev/null || true; \
          fi; \
          if command -v iptables >/dev/null 2>&1; then \
             iptables -D OUTPUT -j VELOX_KS 2>/dev/null || true; \

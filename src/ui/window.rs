@@ -11,8 +11,10 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 use std::cell::RefCell;
 use std::path::PathBuf;
+use std::process::Command;
 use std::rc::Rc;
 use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::i18n::{pango_escape, strings, Lang};
@@ -22,6 +24,7 @@ use crate::system::{autostart, deps, polkit, updater};
 use crate::system::deps::DependencyKind;
 use crate::system::updater::{ReleaseInfo, UpdateCheckResult, CURRENT_VERSION};
 use crate::ui::auth_dialog::show_auth_dialog;
+use crate::ui::bypass_dialog::show_bypass_apps_dialog;
 use crate::ui::deps_dialog::show_install_dependency_dialog;
 use crate::ui::import_dialog::show_import_dialog;
 use crate::ui::particles::{ParticleCanvas, ParticleMode};
@@ -125,6 +128,8 @@ pub struct WindowContext {
     row_kill_switch: adw::SwitchRow,
     row_auto_reconnect: adw::SwitchRow,
     row_passwordless: adw::SwitchRow,
+    row_bypass_apps: adw::ActionRow,
+    bypass_apps_btn: Button,
 
     group_system: adw::PreferencesGroup,
     row_close_to_tray: adw::SwitchRow,
@@ -585,11 +590,29 @@ pub fn build_main_window(
         .active(polkit::is_passwordless_enabled())
         .build();
 
+    let bypass_count = app_state.borrow().bypass_apps.len();
+    let bypass_sub = if bypass_count == 0 {
+        s.row_bypass_apps_sub_off.to_string()
+    } else {
+        s.row_bypass_apps_sub_count
+            .replace("{}", &bypass_count.to_string())
+    };
+    let row_bypass_apps = adw::ActionRow::builder()
+        .title(&pango_escape(s.row_bypass_apps))
+        .subtitle(&pango_escape(&bypass_sub))
+        .build();
+    row_bypass_apps.add_prefix(&Image::from_icon_name("preferences-system-network-symbolic"));
+    let bypass_apps_btn = Button::with_label(s.bypass_configure_btn);
+    bypass_apps_btn.add_css_class("pill");
+    bypass_apps_btn.set_valign(Align::Center);
+    row_bypass_apps.add_suffix(&bypass_apps_btn);
+
     group_security.add(&row_creds);
     group_security.add(&row_dns_guard);
     group_security.add(&row_kill_switch);
     group_security.add(&row_auto_reconnect);
     group_security.add(&row_passwordless);
+    group_security.add(&row_bypass_apps);
     detail_vbox.append(&group_security);
 
     // =========================================================================
@@ -797,6 +820,8 @@ pub fn build_main_window(
         row_kill_switch,
         row_auto_reconnect,
         row_passwordless,
+        row_bypass_apps,
+        bypass_apps_btn,
         group_system,
         row_close_to_tray,
         row_autostart,
@@ -888,7 +913,7 @@ pub fn build_main_window(
     // Import buttons + Paste from clipboard
     for btn in [
         ctx.import_header_btn.clone(),
-        drop_btn,
+        drop_btn.clone(),
         ctx.empty_import_btn.clone(),
     ] {
         let c = ctx.clone();
@@ -901,22 +926,96 @@ pub fn build_main_window(
         });
     }
 
-    // Whole-window Drag & Drop for .ovpn files
+    // Whole-window Drag & Drop for .ovpn / .conf files AND text configs (Wayland + X11 safe!)
+    // Uses Capture phase so child widgets never swallow drops, and accepts COPY|MOVE|LINK actions.
     {
-        let drop_target = DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
+        let drop_target = DropTarget::builder()
+            .actions(gdk::DragAction::COPY | gdk::DragAction::MOVE | gdk::DragAction::LINK)
+            .propagation_phase(gtk4::PropagationPhase::Capture)
+            .build();
+        drop_target.set_types(&[
+            gdk::FileList::static_type(),
+            gio::File::static_type(),
+            String::static_type(),
+        ]);
+
+        let drop_btn_enter = drop_btn.clone();
+        drop_target.connect_enter(move |_, _, _| {
+            drop_btn_enter.add_css_class("velox-drop-active");
+            gdk::DragAction::COPY
+        });
+        let drop_btn_leave = drop_btn.clone();
+        drop_target.connect_leave(move |_| {
+            drop_btn_leave.remove_css_class("velox-drop-active");
+        });
+
         let c = ctx.clone();
+        let drop_btn_drop = drop_btn.clone();
         drop_target.connect_drop(move |_, value, _, _| {
+            drop_btn_drop.remove_css_class("velox-drop-active");
+
+            // 1. Standard FileList (Nautilus, Dolphin, Thunar, Telegram, Chromium)
             if let Ok(list) = value.get::<gdk::FileList>() {
                 for file in list.files() {
                     if let Some(path) = file.path() {
+                        if path.exists() {
+                            c.handle_ovpn_path(path);
+                            return true;
+                        }
+                    }
+                }
+            }
+            // 2. Single gio::File
+            if let Ok(file) = value.get::<gio::File>() {
+                if let Some(path) = file.path() {
+                    if path.exists() {
                         c.handle_ovpn_path(path);
                         return true;
                     }
                 }
             }
+            // 3. Raw text/uri-list, gnome-copied-files, local file path, or pasted config text
+            if let Ok(raw) = value.get::<String>() {
+                if c.handle_text_or_uri_payload(&raw) {
+                    return true;
+                }
+            }
             false
         });
         window.add_controller(drop_target);
+    }
+
+    // Bypass Apps Configure button
+    {
+        let c = ctx.clone();
+        ctx.bypass_apps_btn.connect_clicked(move |_| {
+            let lang = c.app_state.borrow().lang;
+            let current = c.app_state.borrow().bypass_apps.clone();
+            let c_toast = c.clone();
+            let c_save = c.clone();
+            show_bypass_apps_dialog(
+                &c.window,
+                lang,
+                current,
+                move |msg| c_toast.show_toast(msg),
+                move |new_list| {
+                    c_save.app_state.borrow_mut().bypass_apps = new_list;
+                    c_save.app_state.borrow().save();
+                    c_save.refresh_bypass_row();
+                    let s = strings(c_save.app_state.borrow().lang);
+                    let is_active = c_save.active_profile_id.borrow().is_some()
+                        && !matches!(
+                            *c_save.conn_state.borrow(),
+                            ConnectionState::Disconnected | ConnectionState::AuthFailed
+                        );
+                    c_save.show_toast(if is_active {
+                        s.bypass_reconnect_toast
+                    } else {
+                        s.bypass_saved_toast
+                    });
+                },
+            );
+        });
     }
 
     // Language toggle
@@ -1187,6 +1286,14 @@ pub fn build_main_window(
         window.add_action(&act_upd);
     }
     {
+        let act_paste = gio::SimpleAction::new("paste-config", None);
+        let c = ctx.clone();
+        act_paste.connect_activate(move |_, _| {
+            c.import_from_clipboard();
+        });
+        window.add_action(&act_paste);
+    }
+    {
         let act_quit = gio::SimpleAction::new("quit", None);
         let c = ctx.clone();
         act_quit.connect_activate(move |_, _| {
@@ -1406,6 +1513,7 @@ impl WindowContext {
             .set_title(&pango_escape(s.row_passwordless));
         self.row_passwordless
             .set_subtitle(&pango_escape(s.row_passwordless_sub));
+        self.refresh_bypass_row();
 
         self.group_system.set_title(&pango_escape(s.group_system));
         self.row_close_to_tray
@@ -1943,12 +2051,6 @@ impl WindowContext {
             return;
         }
 
-        if active_id.is_some() && !matches!(st, ConnectionState::Disconnected) {
-            self.vpn.borrow_mut().disconnect(false);
-            *self.connected_since.borrow_mut() = None;
-            *self.tunnel_ip.borrow_mut() = None;
-        }
-
         // For real profiles, verify the matching engine (`openvpn` or `wireguard-tools`) is installed!
         if !profile.is_simulated {
             let (kind, available) = match profile.protocol {
@@ -1970,6 +2072,11 @@ impl WindowContext {
                 }
             };
             if !available {
+                if active_id.is_some() && !matches!(st, ConnectionState::Disconnected) {
+                    self.vpn.borrow_mut().disconnect(false);
+                    *self.connected_since.borrow_mut() = None;
+                    *self.tunnel_ip.borrow_mut() = None;
+                }
                 *self.active_missing_dep.borrow_mut() = kind;
                 self.refresh_deps_banner();
                 self.open_install_dependency_dialog(kind);
@@ -2011,6 +2118,11 @@ impl WindowContext {
                     self.start_vpn_connect(&profile, Some(saved), false);
                     return;
                 }
+            }
+            if active_id.is_some() && !matches!(st, ConnectionState::Disconnected) {
+                self.vpn.borrow_mut().disconnect(false);
+                *self.connected_since.borrow_mut() = None;
+                *self.tunnel_ip.borrow_mut() = None;
             }
             self.prompt_credentials_for(&profile, None);
         } else {
@@ -2076,6 +2188,7 @@ impl WindowContext {
         let dns_guard = self.app_state.borrow().dns_guard;
         let kill_switch = self.app_state.borrow().kill_switch;
         let auto_reconnect = self.app_state.borrow().auto_reconnect;
+        let bypass_apps = self.app_state.borrow().bypass_apps.clone();
 
         *self.active_profile_id.borrow_mut() = Some(profile.id.clone());
         *self.conn_state.borrow_mut() = ConnectionState::Connecting;
@@ -2088,9 +2201,14 @@ impl WindowContext {
         self.rebuild_sidebar();
         self.refresh_detail();
 
-        self.vpn
-            .borrow_mut()
-            .connect(profile, creds, dns_guard, kill_switch, auto_reconnect);
+        self.vpn.borrow_mut().connect(
+            profile,
+            creds,
+            dns_guard,
+            kill_switch,
+            auto_reconnect,
+            bypass_apps,
+        );
     }
 
     fn disconnect_current(&self) {
@@ -2425,31 +2543,198 @@ impl WindowContext {
         });
     }
 
+    fn refresh_bypass_row(&self) {
+        let s = strings(self.app_state.borrow().lang);
+        let n = self.app_state.borrow().bypass_apps.len();
+        let sub = if n == 0 {
+            s.row_bypass_apps_sub_off.to_string()
+        } else {
+            s.row_bypass_apps_sub_count.replace("{}", &n.to_string())
+        };
+        self.row_bypass_apps
+            .set_title(&pango_escape(s.row_bypass_apps));
+        self.row_bypass_apps.set_subtitle(&pango_escape(&sub));
+        self.bypass_apps_btn.set_label(s.bypass_configure_btn);
+    }
+
+    fn handle_text_or_uri_payload(&self, raw: &str) -> bool {
+        let paths = parse_uri_or_path_lines(raw);
+        if let Some(first_path) = paths.into_iter().next() {
+            self.handle_ovpn_path(first_path);
+            return true;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let fname = if crate::vpn::config::is_wireguard_text(trimmed) {
+            "wireguard-pasted.conf"
+        } else {
+            "openvpn-pasted.ovpn"
+        };
+        if let Ok(parsed) = parse_config_str(fname, trimmed, None) {
+            self.present_parsed_import(parsed);
+            return true;
+        }
+        false
+    }
+
     fn import_from_clipboard(&self) {
         let Some(display) = gdk::Display::default() else {
+            self.import_from_system_clipboard_or_dialog();
             return;
         };
-        let c = self.clone();
-        display.clipboard().read_text_async(
+        let clipboard = display.clipboard();
+
+        // 1. Try reading copied files (Ctrl+C on a .ovpn / .conf file in Nautilus/Dolphin/Thunar)
+        let c1 = self.clone();
+        let clip_text_fallback = clipboard.clone();
+        clipboard.read_value_async(
+            gdk::FileList::static_type(),
+            glib::Priority::DEFAULT,
             gio::Cancellable::NONE,
-            move |res| match res {
-                Ok(Some(text)) if !text.trim().is_empty() => {
-                    let fname = if crate::vpn::config::is_wireguard_text(&text) {
-                        "wireguard-pasted.conf"
-                    } else {
-                        "openvpn-pasted.ovpn"
-                    };
-                    match parse_config_str(fname, &text, None) {
-                        Ok(parsed) => c.present_parsed_import(parsed),
-                        Err(e) => c.show_toast(&e),
+            move |res| {
+                if let Ok(val) = res {
+                    if let Ok(list) = val.get::<gdk::FileList>() {
+                        for file in list.files() {
+                            if let Some(path) = file.path() {
+                                if path.exists() {
+                                    c1.handle_ovpn_path(path);
+                                    return;
+                                }
+                            }
+                        }
                     }
                 }
-                _ => {
-                    let s = strings(c.app_state.borrow().lang);
-                    c.show_toast(s.paste_empty_toast);
-                }
+                // 2. Try GTK4 plain-text clipboard read
+                let c2 = c1.clone();
+                clip_text_fallback.read_text_async(gio::Cancellable::NONE, move |text_res| {
+                    if let Ok(Some(text)) = text_res {
+                        if c2.handle_text_or_uri_payload(&text) {
+                            return;
+                        }
+                    }
+                    // 3. Fallback to wl-paste / xclip / xsel (Wayland/Hyprland/Qt/cliphist safe!)
+                    c2.import_from_system_clipboard_or_dialog();
+                });
             },
         );
+    }
+
+    fn import_from_system_clipboard_or_dialog(&self) {
+        let (tx, rx) = mpsc::channel::<Option<String>>();
+        thread::spawn(move || {
+            let _ = tx.send(read_system_clipboard_fallback());
+        });
+
+        let c = self.clone();
+        glib::timeout_add_local(Duration::from_millis(60), move || match rx.try_recv() {
+            Ok(Some(raw)) => {
+                if !c.handle_text_or_uri_payload(&raw) {
+                    c.open_manual_paste_dialog(Some(&raw));
+                }
+                glib::ControlFlow::Break
+            }
+            Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                c.open_manual_paste_dialog(None);
+                glib::ControlFlow::Break
+            }
+            Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+        });
+    }
+
+    fn open_manual_paste_dialog(&self, prefill: Option<&str>) {
+        let s = strings(self.app_state.borrow().lang);
+        let dialog = adw::Dialog::builder()
+            .title(s.paste_dialog_title)
+            .content_width(500)
+            .content_height(380)
+            .build();
+
+        let toolbar = adw::ToolbarView::new();
+        toolbar.add_top_bar(&adw::HeaderBar::new());
+
+        let body = GtkBox::new(Orientation::Vertical, 12);
+        body.set_margin_top(14);
+        body.set_margin_bottom(20);
+        body.set_margin_start(20);
+        body.set_margin_end(20);
+
+        let desc = Label::new(Some(s.paste_dialog_subtitle));
+        desc.set_halign(Align::Start);
+        desc.set_xalign(0.0);
+        desc.set_wrap(true);
+        desc.add_css_class("velox-muted");
+        body.append(&desc);
+
+        let buf = TextBuffer::new(None);
+        if let Some(txt) = prefill {
+            buf.set_text(txt);
+        }
+        let view = TextView::with_buffer(&buf);
+        view.set_wrap_mode(WrapMode::WordChar);
+        view.add_css_class("velox-log-view");
+        view.set_left_margin(10);
+        view.set_right_margin(10);
+        view.set_top_margin(8);
+        view.set_bottom_margin(8);
+
+        let scroll = ScrolledWindow::builder()
+            .vexpand(true)
+            .min_content_height(180)
+            .child(&view)
+            .build();
+        body.append(&scroll);
+
+        let err_lbl = Label::new(None);
+        err_lbl.set_halign(Align::Start);
+        err_lbl.set_xalign(0.0);
+        err_lbl.set_wrap(true);
+        err_lbl.add_css_class("velox-banner-error");
+        err_lbl.set_visible(false);
+        body.append(&err_lbl);
+
+        let actions = GtkBox::new(Orientation::Horizontal, 10);
+        actions.set_halign(Align::End);
+        let cancel_btn = Button::with_label(s.cancel);
+        cancel_btn.add_css_class("pill");
+        let import_btn = Button::with_label(s.paste_dialog_import_btn);
+        import_btn.add_css_class("suggested-action");
+        import_btn.add_css_class("pill");
+        actions.append(&cancel_btn);
+        actions.append(&import_btn);
+        body.append(&actions);
+
+        toolbar.set_content(Some(&body));
+        dialog.set_child(Some(&toolbar));
+
+        {
+            let dlg = dialog.clone();
+            cancel_btn.connect_clicked(move |_| {
+                dlg.close();
+            });
+        }
+        {
+            let c = self.clone();
+            let dlg = dialog.clone();
+            let buf_r = buf.clone();
+            let err_r = err_lbl.clone();
+            let empty_msg = s.paste_empty_toast;
+            import_btn.connect_clicked(move |_| {
+                let start = buf_r.start_iter();
+                let end = buf_r.end_iter();
+                let text = buf_r.text(&start, &end, false).to_string();
+                if c.handle_text_or_uri_payload(&text) {
+                    dlg.close();
+                } else {
+                    err_r.set_text(empty_msg);
+                    err_r.set_visible(true);
+                }
+            });
+        }
+
+        dialog.present(Some(&self.window));
+        view.grab_focus();
     }
 
     fn handle_ovpn_path(&self, path: PathBuf) {
@@ -2614,5 +2899,102 @@ fn format_rate(bps: u64) -> String {
         format!("{:.0} KB/s", bps as f64 / 1_000.0)
     } else {
         format!("{bps} B/s")
+    }
+}
+
+/// Reads system clipboard using native Wayland (`wl-paste`) or X11 (`xclip` / `xsel`) tools
+/// when GTK4's async clipboard read returns empty or unsupported MIME types.
+fn read_system_clipboard_fallback() -> Option<String> {
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-paste", &["--no-newline", "--type", "text/uri-list"]),
+        ("wl-paste", &["--no-newline", "--type", "x-special/gnome-copied-files"]),
+        ("wl-paste", &["--no-newline"]),
+        ("xclip", &["-o", "-selection", "clipboard", "-t", "text/uri-list"]),
+        ("xclip", &["-o", "-selection", "clipboard"]),
+        ("xsel", &["-ob"]),
+    ];
+
+    for (bin, args) in candidates {
+        if let Ok(out) = Command::new(bin).args(*args).output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).into_owned();
+                if !s.trim().is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parses `text/uri-list`, `x-special/gnome-copied-files` (`copy\nfile:///...`), or raw
+/// local file paths into existing `PathBuf`s.
+pub fn parse_uri_or_path_lines(raw: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for raw_line in raw.lines() {
+        let line = raw_line.trim().trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // Header line used by x-special/gnome-copied-files
+        if line.eq_ignore_ascii_case("copy") || line.eq_ignore_ascii_case("cut") {
+            continue;
+        }
+        let candidate = if let Some(rest) = line.strip_prefix("file://") {
+            let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
+            PathBuf::from(percent_decode(path_part))
+        } else {
+            let unquoted = line.trim_matches('"').trim_matches('\'');
+            if !unquoted.starts_with('/') {
+                continue;
+            }
+            PathBuf::from(unquoted)
+        };
+        if candidate.exists() && candidate.is_file() {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = &input[i + 1..i + 3];
+            if let Ok(b) = u8::from_str_radix(hex, 16) {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_file_uris_gnome_copied_files_and_percent_encoding() {
+        let tmp_dir = std::env::temp_dir().join(format!("velox_dnd_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let spaced_file = tmp_dir.join("my server.ovpn");
+        std::fs::write(&spaced_file, "client\nremote example.com 1194\n").unwrap();
+
+        let encoded = spaced_file.to_string_lossy().replace(' ', "%20");
+        let payload = format!("copy\nfile://{encoded}\r\n");
+        let parsed = parse_uri_or_path_lines(&payload);
+        assert_eq!(parsed, vec![spaced_file.clone()]);
+
+        let raw_path_payload = format!("\"{}\"\n", spaced_file.display());
+        assert_eq!(parse_uri_or_path_lines(&raw_path_payload), vec![spaced_file]);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
